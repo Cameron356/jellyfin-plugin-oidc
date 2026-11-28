@@ -165,6 +165,20 @@ public class AdminController : ControllerBase
             }
         }
 
+        // The unsafe mode is a one-click account takeover at providers where
+        // users can rename themselves, so it is only saved with an explicit
+        // acknowledgement (the page makes the administrator type "I understand").
+        if (firstSignInMode == FirstSignInMode.TrustUsername && !request.ConfirmUnsafeFirstSignIn)
+        {
+            return BadRequest(new
+            {
+                saved = false,
+                reason = "unsafe-mode-not-confirmed",
+                message = "Trusting the username claim is unsafe: every unlinked account is claimable by name. "
+                    + "On this page, type \"I understand\" to confirm the mode before saving.",
+            });
+        }
+
         var config = new PluginConfiguration
         {
             Issuer = issuer,
@@ -214,9 +228,9 @@ public class AdminController : ControllerBase
         if (config.FirstSignInMode == FirstSignInMode.TrustUsername)
         {
             warnings.Add(
-                "Trusting the username claim can let someone take over another account: anyone who can rename "
-                + "their provider account to another user's name is signed in as that user. Use admin approval "
-                + "unless your provider does not let users change their own username.");
+                "Trusting the username claim can let someone take over another account: every Jellyfin account "
+                + "that has not been linked yet is claimable by anyone who can rename their provider account to that "
+                + "name. Use admin approval unless your provider does not let users change their own username.");
         }
 
         if (string.IsNullOrWhiteSpace(config.PublicBaseUrl))
@@ -276,6 +290,7 @@ public class AdminController : ControllerBase
             var claimsSupported = root.TryGetProperty("claims_supported", out var claims) && claims.ValueKind == JsonValueKind.Array
                 ? claims.EnumerateArray().Select(s => s.GetString()).OfType<string>().ToArray()
                 : Array.Empty<string>();
+            var advertisesEmailVerified = claimsSupported.Contains("email_verified", StringComparer.OrdinalIgnoreCase);
 
             return new JsonResult(new
             {
@@ -287,7 +302,12 @@ public class AdminController : ControllerBase
                 userinfoEndpoint = Read("userinfo_endpoint"),
                 scopesSupported,
                 claimsSupported,
-                advertisesEmailVerified = claimsSupported.Contains("email_verified", StringComparer.OrdinalIgnoreCase),
+                advertisesEmailVerified,
+                emailVerifiedHint = advertisesEmailVerified
+                    ? null
+                    : "This provider does not advertise email_verified. If its tokens never include that claim, "
+                        + "every sign-in will be refused while \"Require a verified e-mail address\" is on. Turn that "
+                        + "setting off unless the provider really sends email_verified.",
                 warning,
             });
         }
@@ -489,6 +509,27 @@ public class AdminController : ControllerBase
                     message = "That Jellyfin account is disabled. Enable it first, or choose another one.",
                 });
             }
+
+            // An administrator account must not be linked to a person who is not
+            // an administrator at the provider. Without this, approving a renamed
+            // identity onto the administrator account would hand out admin access
+            // through the approval click, bypassing the first-link guard.
+            if (user.HasPermission(PermissionKind.IsAdministrator)
+                && !AdminLinkGuard.ApprovalMayTargetAdministrator(entry.Groups, plugin.Configuration.AdminGroups))
+            {
+                _audit.Add("approval-refused", SafeText.Clean(entry.Username), "AdministratorNeedsAdminGroup");
+                _log.LogWarning(
+                    "OIDC approval onto administrator {User} refused: the request is not in an administrator group",
+                    SafeText.Clean(user.Username));
+                return StatusCode(StatusCodes.Status403Forbidden, new
+                {
+                    approved = false,
+                    reason = AdminLinkGuard.AdministratorNeedsAdminGroup,
+                    message = "That account is a Jellyfin administrator, and this sign-in is not in an administrator group. "
+                        + "Approving it would give the person administrator access. Add them to an administrator group at "
+                        + "the provider first, or choose a different account.",
+                });
+            }
         }
         else if (request.CreateUser)
         {
@@ -647,6 +688,25 @@ public class AdminController : ControllerBase
             };
         }
 
+        // A direct link has no provider groups to check, so an administrator
+        // account can only be linked after an explicit confirmation. Otherwise a
+        // pasted subject id could silently give somebody administrator access.
+        if (user.HasPermission(PermissionKind.IsAdministrator)
+            && !AdminLinkGuard.DirectLinkMayTargetAdministrator(request.ConfirmAdministrator))
+        {
+            _audit.Add("link-refused", SafeText.Clean(user.Username), "AdministratorConfirmationRequired");
+            _log.LogWarning(
+                "OIDC direct link to administrator {User} refused: no explicit confirmation",
+                SafeText.Clean(user.Username));
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                linked = false,
+                reason = AdminLinkGuard.AdministratorConfirmationRequired,
+                message = "That Jellyfin account is an administrator. Linking a provider identity to it gives that "
+                    + "person administrator access. If you really mean to do that, confirm it on the page and try again.",
+            });
+        }
+
         var result = _links.Link(issuer, subject, user.Id, user.Username);
         if (result is AccountLinkResult.UserLinkedToOtherSubject or AccountLinkResult.SubjectLinkedToOtherUser)
         {
@@ -737,6 +797,13 @@ public class AdminController : ControllerBase
         /// </summary>
         public string? FirstSignInMode { get; set; }
 
+        /// <summary>
+        /// Gets or sets a value indicating whether the administrator explicitly
+        /// confirmed the unsafe trust-username first-sign-in mode. Required
+        /// whenever that mode is being saved.
+        /// </summary>
+        public bool ConfirmUnsafeFirstSignIn { get; set; }
+
         /// <summary>Gets or sets a value indicating whether new users may be created.</summary>
         public bool AllowCreatingNewUsers { get; set; }
 
@@ -790,6 +857,13 @@ public class AdminController : ControllerBase
 
         /// <summary>Gets or sets the Jellyfin user id.</summary>
         public Guid? UserId { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the administrator explicitly
+        /// confirmed linking to an administrator account. Required when the target
+        /// account has the administrator flag.
+        /// </summary>
+        public bool ConfirmAdministrator { get; set; }
     }
 
     /// <summary>

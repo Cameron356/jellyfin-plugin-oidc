@@ -42,6 +42,9 @@ const problems = [];
   const modeWarning = await page.locator('#mode-warning').isVisible();
   console.log('unsafe mode warning visible:', modeWarning);
   if (!modeWarning) problems.push('the trust-username warning was not shown');
+  const trustConfirmVisible = await page.locator('#trust-confirm-container').isVisible();
+  console.log('trust confirmation field visible:', trustConfirmVisible);
+  if (!trustConfirmVisible) problems.push('the trust-username confirmation field was not shown');
 
   await page.waitForSelector('#pending-body tr', { timeout: 15000 });
   const pendingRows = await page.locator('#pending-body tr').count();
@@ -84,6 +87,51 @@ const problems = [];
     { timeout: 15000 }
   );
   console.log('unlinked one account, rows now:', await page.locator('#links-body tr').count());
+
+  // Linking a provider identity to an administrator needs a typed confirmation.
+  await page.waitForFunction(
+    () => document.querySelectorAll('#link-user option').length > 1,
+    { timeout: 15000 }
+  );
+  const adminUser = await page.evaluate(() => {
+    const select = document.querySelector('#link-user');
+    const option = Array.from(select.options).find((item) => item.textContent.includes('(administrator'));
+    return option ? { value: option.value, label: option.textContent } : null;
+  });
+  if (!adminUser) {
+    problems.push('the user picker did not mark an administrator');
+  } else {
+    const username = adminUser.label.split(' (')[0];
+    console.log('administrator picker entry:', adminUser.label);
+    await page.selectOption('#link-user', adminUser.value);
+    await page.waitForFunction(
+      () => !document.querySelector('#link-admin-confirm-container').hidden,
+      { timeout: 10000 }
+    );
+    await page.fill('#link-subject', 'browser-admin-subject');
+    await page.click('#add-link');
+    await page.waitForFunction(
+      () => (document.querySelector('#link-status') || {}).textContent?.includes('Type the administrator'),
+      { timeout: 10000 }
+    );
+    console.log('add-link without confirmation:', await page.locator('#link-status').innerText());
+    await page.fill('#link-admin-confirm', username);
+    await page.click('#add-link');
+    await page.waitForFunction(
+      () => (document.querySelector('#link-status') || {}).textContent?.startsWith('Linked'),
+      { timeout: 15000 }
+    );
+    console.log('add-link confirmed:', await page.locator('#link-status').innerText());
+  }
+
+  // Saving the unsafe mode needs the typed acknowledgement too.
+  await page.click('#save');
+  await page.waitForFunction(
+    () => (document.querySelector('#save-status') || {}).textContent?.includes('Type I understand'),
+    { timeout: 10000 }
+  );
+  console.log('save without confirmation:', await page.locator('#save-status').innerText());
+  await page.fill('#trustConfirm', 'I understand');
 
   await page.click('#save');
   await page.waitForFunction(

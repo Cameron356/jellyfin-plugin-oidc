@@ -1,22 +1,30 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Jellyfin.Plugin.Oidc.Auth;
 
 /// <summary>
 /// A small in-memory sliding-window rate limiter. Keys with no recent activity
-/// are swept out so a flood of distinct keys cannot grow the dictionary for ever.
+/// are swept out, and the number of live keys has a hard ceiling (the oldest is
+/// dropped), so a flood of distinct keys cannot grow the dictionary for ever.
 /// </summary>
 public sealed class RateLimiter
 {
     private const int SweepEvery = 128;
 
+    /// <summary>Default maximum number of live keys kept by one limiter.</summary>
+    public const int DefaultMaxKeys = 4096;
+
     private readonly int _limit;
     private readonly TimeSpan _window;
+    private readonly int _maxKeys;
     private readonly Func<DateTimeOffset> _clock;
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _hits = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _order = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private long _sequence;
     private int _operations;
 
     /// <summary>
@@ -25,15 +33,22 @@ public sealed class RateLimiter
     /// <param name="limit">Maximum attempts per window.</param>
     /// <param name="window">Window length.</param>
     /// <param name="clock">Clock override for tests.</param>
-    public RateLimiter(int limit, TimeSpan window, Func<DateTimeOffset>? clock = null)
+    /// <param name="maxKeys">Maximum number of live keys; the oldest is dropped when it is reached.</param>
+    public RateLimiter(int limit, TimeSpan window, Func<DateTimeOffset>? clock = null, int maxKeys = DefaultMaxKeys)
     {
         if (limit < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(limit));
         }
 
+        if (maxKeys < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxKeys));
+        }
+
         _limit = limit;
         _window = window;
+        _maxKeys = maxKeys;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -66,7 +81,17 @@ public sealed class RateLimiter
         var now = _clock();
         lock (_gate)
         {
-            var queue = _hits.GetOrAdd(key, _ => new Queue<DateTimeOffset>());
+            if (!_hits.TryGetValue(key, out var queue))
+            {
+                // Bound the dictionary itself, not just its lifetime: distinct
+                // source IPs arriving faster than the sweep can run would
+                // otherwise grow it with every request. Drop the oldest key.
+                EvictOldestLocked();
+                queue = new Queue<DateTimeOffset>();
+                _hits[key] = queue;
+                _order[key] = ++_sequence;
+            }
+
             var cutoff = now - _window;
             while (queue.Count > 0 && queue.Peek() <= cutoff)
             {
@@ -137,11 +162,27 @@ public sealed class RateLimiter
 
             if (pair.Value.Count == 0 && _hits.TryRemove(pair.Key, out _))
             {
+                _order.Remove(pair.Key);
                 removed++;
             }
         }
 
         return removed;
+    }
+
+    /// <summary>
+    /// Makes room for one new key when the hard ceiling has been reached. The
+    /// key that has been tracked longest (the oldest still-live key) is dropped,
+    /// so a distributed flood keeps at most <c>maxKeys</c> entries.
+    /// </summary>
+    private void EvictOldestLocked()
+    {
+        while (_hits.Count >= _maxKeys && _order.Count > 0)
+        {
+            var oldest = _order.MinBy(pair => pair.Value).Key;
+            _order.Remove(oldest);
+            _hits.TryRemove(oldest, out _);
+        }
     }
 
     private void MaybeSweep()

@@ -147,4 +147,81 @@ public class RateLimiterTests
         Assert.Equal(1, limiter.Sweep());
         Assert.Equal(0, limiter.KeyCount);
     }
+
+    [Fact]
+    public void Live_keys_have_a_hard_cap_and_the_oldest_is_dropped()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(1, TimeSpan.FromMinutes(10), () => now, maxKeys: 3);
+
+        for (var i = 0; i < 10; i++)
+        {
+            now = now.AddSeconds(1);
+            Assert.True(limiter.TryAcquire("ip-" + i));
+        }
+
+        // The dictionary never grows past the ceiling, even though every key is
+        // still inside the window and none is eligible for the sweep.
+        Assert.Equal(3, limiter.KeyCount);
+
+        // The most recent keys survived; the oldest ones were dropped.
+        Assert.Equal(0, limiter.Count("ip-0"));
+        Assert.Equal(0, limiter.Count("ip-6"));
+        Assert.Equal(1, limiter.Count("ip-7"));
+        Assert.Equal(1, limiter.Count("ip-9"));
+    }
+
+    [Fact]
+    public void A_dropped_key_starts_with_a_fresh_budget()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(1, TimeSpan.FromMinutes(10), () => now, maxKeys: 2);
+
+        Assert.True(limiter.TryAcquire("old"));
+        Assert.False(limiter.TryAcquire("old"));
+
+        // Two new distinct keys push "old" out of the capped dictionary.
+        Assert.True(limiter.TryAcquire("one"));
+        Assert.True(limiter.TryAcquire("two"));
+        Assert.Equal(2, limiter.KeyCount);
+        Assert.Equal(0, limiter.Count("old"));
+
+        // Coming back is a new key, so the budget starts again. This is the
+        // documented trade-off of a bounded table under a distributed flood.
+        Assert.True(limiter.TryAcquire("old"));
+        Assert.Equal(2, limiter.KeyCount);
+    }
+
+    [Fact]
+    public void The_hard_cap_leaves_room_for_the_sweep()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(1, TimeSpan.FromMinutes(1), () => now, maxKeys: 5);
+
+        for (var i = 0; i < 20; i++)
+        {
+            limiter.TryAcquire("ip-" + i);
+        }
+
+        Assert.Equal(5, limiter.KeyCount);
+
+        now = now.AddMinutes(2);
+        Assert.Equal(5, limiter.Sweep());
+        Assert.Equal(0, limiter.KeyCount);
+
+        // The ordering table was cleaned up with the hits, so the next keys fit.
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.True(limiter.TryAcquire("later-" + i));
+        }
+
+        Assert.Equal(5, limiter.KeyCount);
+    }
+
+    [Fact]
+    public void The_key_cap_must_be_positive()
+    {
+        Assert.Throws<System.ArgumentOutOfRangeException>(
+            () => new RateLimiter(1, TimeSpan.FromMinutes(1), maxKeys: 0));
+    }
 }

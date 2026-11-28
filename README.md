@@ -101,8 +101,11 @@ a request that the administrator can see and refuse.
 is matched case-insensitively against Jellyfin users and the binding is created
 automatically. A first-time identity that matches an existing administrator is
 refused unless it is also in an admin group. Use this only when the provider does
-not let users change their own username. The configuration page shows a warning
-while it is selected.
+not let users change their own username. **Every account that has not been linked
+yet is claimable by name** until its owner signs in, so switching this mode on
+requires typing *I understand* on the configuration page (the server refuses the
+save without the acknowledgement), and the page shows a warning while it is
+selected.
 
 Both modes share the same refusals: not in an allowed group, `email_verified`
 false or missing, a disabled account, an unknown user with creation off, or a
@@ -114,8 +117,13 @@ anything is recorded, so refused people never fill the queue.
 * **Approve / reject** pending requests on the plugin page. Requests are kept in
   memory, capped at 100 (the oldest is dropped), and a repeated sign-in from the
   same identity refreshes its one request instead of adding duplicates.
+  Approving onto an account that has the administrator flag is refused unless
+  the request's provider groups include an administrator group.
 * **Add a link** directly on the plugin page (issuer defaults to the configured
-  one) to pre-link accounts in bulk before anyone signs in.
+  one) to pre-link accounts in bulk before anyone signs in. A direct link carries
+  no provider groups, so targeting an administrator account additionally requires
+  typing that account's name on the page (the request carries
+  `confirmAdministrator: true`).
 * **Unlink** on the Linked accounts table removes a binding. The account is then
   unlinked: in admin-approval mode it is not claimable by name again, it needs a
   new approval or a direct link. Account links are never merged or renamed.
@@ -140,7 +148,8 @@ than a name. Admin approval keeps even the first sign-in from trusting a name.
 6. Disabled accounts stay refused, and so does a username that is already bound to a different identity.
 7. If a group matches an admin group, the administrator flag is set. If not, the flag is left exactly as it
    is – never granted, never removed. A user created by this sign-in is never granted administrator in the
-   same request.
+   same request. An existing administrator account can only be linked by an identity that is also in an
+   administrator group (for a direct, group-less link: only after the explicit confirmation on the page).
 8. A normal Jellyfin session is created with `ISessionManager.AuthenticateDirect`, and the access token is
    handed to the stock web client the same way it stores its own credentials. Tokens never appear in URLs
    or logs.

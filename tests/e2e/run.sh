@@ -124,7 +124,9 @@ MOCK_CONFIG='{
       {"requestParam": "client_id", "match": "approval-gina", "claims": {"sub": "gina-sub", "aud": ["approval-gina"], "preferred_username": "gina", "email": "gina@example.com", "email_verified": true, "groups": ["media-users"]}},
       {"requestParam": "client_id", "match": "approval-thief", "claims": {"sub": "thief-sub", "aud": ["approval-thief"], "preferred_username": "henry", "email": "thief@example.com", "email_verified": true, "groups": ["media-users"]}},
       {"requestParam": "client_id", "match": "approval-ivan", "claims": {"sub": "ivan-sub", "aud": ["approval-ivan"], "preferred_username": "ivan", "email": "ivan@example.com", "email_verified": true, "groups": ["media-users"]}},
-      {"requestParam": "client_id", "match": "approval-other", "claims": {"sub": "other-sub", "aud": ["approval-other"], "preferred_username": "henry", "email": "other@example.com", "email_verified": true, "groups": ["media-users"]}}
+      {"requestParam": "client_id", "match": "approval-other", "claims": {"sub": "other-sub", "aud": ["approval-other"], "preferred_username": "henry", "email": "other@example.com", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "approval-boss", "claims": {"sub": "boss2-sub", "aud": ["approval-boss"], "preferred_username": "boss", "email": "boss2@example.com", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "approval-owner", "claims": {"sub": "owner-sub", "aud": ["approval-owner"], "preferred_username": "owneracct", "email": "owner@example.com", "email_verified": true, "groups": ["media-users", "admins"]}}
     ]}
   ]
 }'
@@ -260,6 +262,7 @@ BOSS_ID=$(mkuser boss)
 GINA_ID=$(mkuser gina)
 HENRY_ID=$(mkuser henry)
 IVAN_ID=$(mkuser ivan)
+OWNER_ID=$(mkuser owneracct)
 
 if [ -z "$ALICE_ID" ] || [ -z "$DAVE_ID" ] || [ -z "$BOSS_ID" ]; then
   echo "could not create test users" >&2
@@ -272,10 +275,11 @@ set_admin() { # userId true|false
   curl -s -X POST "$JF/Users/$1/Policy" "${ADMIN_AUTH[@]}" -d "$policy" >/dev/null
 }
 
-# Disable dave, make boss an administrator.
+# Disable dave, make boss and owneracct administrators.
 DAVE_POLICY=$(curl -s "$JF/Users/$DAVE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsDisabled = true')
 curl -s -X POST "$JF/Users/$DAVE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$DAVE_POLICY" >/dev/null
 set_admin "$BOSS_ID" true
+set_admin "$OWNER_ID" true
 
 is_admin() { # userId
   curl -s "$JF/Users/$1" "${ADMIN_AUTH[@]}" | jq -r '.Policy.IsAdministrator'
@@ -287,6 +291,8 @@ configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] 
   local verified=${6:-true}
   local insecure=${7:-true}
   local mode=${8:-trust-username}
+  local confirm=false
+  [ "$mode" = "trust-username" ] && confirm=true
   local body
   body=$(jq -n \
     --arg issuer "$issuer" \
@@ -297,12 +303,13 @@ configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] 
     --argjson verified "$verified" \
     --argjson insecure "$insecure" \
     --arg mode "$mode" \
+    --argjson confirm "$confirm" \
     --arg base "$JF" \
     '{issuer: $issuer, clientId: $clientId, clientSecret: "", scopes: "openid profile email groups",
       usernameClaim: "preferred_username", groupsClaim: "groups", allowedGroups: $allowed,
       adminGroups: $admins, buttonText: "Sign in with the test provider",
-      firstSignInMode: $mode, allowCreatingNewUsers: $create, requireVerifiedEmail: $verified,
-      allowInsecureCookies: $insecure, publicBaseUrl: $base}')
+      firstSignInMode: $mode, confirmUnsafeFirstSignIn: $confirm, allowCreatingNewUsers: $create,
+      requireVerifiedEmail: $verified, allowInsecureCookies: $insecure, publicBaseUrl: $base}')
   curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$body" | jq -e '.saved == true' >/dev/null
 }
 
@@ -373,6 +380,35 @@ DEFAULT_BODY=$(jq -n \
 curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$DEFAULT_BODY" | jq -e '.saved == true' >/dev/null
 expect_eq "first sign-in defaults to admin approval" "admin-approval" \
   "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.firstSignInMode')"
+
+# Switching to trust-username is refused unless the administrator typed the
+# acknowledgement (the page only sets the flag after "I understand" is typed).
+TRUST_UNCONFIRMED=$(printf '%s' "$DEFAULT_BODY" | jq '.firstSignInMode = "trust-username"')
+TRUST_CODE=$(curl -s -o "$WORKDIR/http/trust-unconfirmed.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$TRUST_UNCONFIRMED")
+expect_eq "saving trust-username without confirmation is refused" "400" "$TRUST_CODE"
+expect_eq "the refusal has a distinct reason" "unsafe-mode-not-confirmed" \
+  "$(jq -r '.reason // empty' "$WORKDIR/http/trust-unconfirmed.json")"
+expect_contains "the refusal explains the typed confirmation" \
+  "$(jq -r '.message // empty' "$WORKDIR/http/trust-unconfirmed.json")" "I understand"
+expect_eq "the refused save did not change the mode" "admin-approval" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.firstSignInMode')"
+
+TRUST_CONFIRMED=$(printf '%s' "$TRUST_UNCONFIRMED" | jq '.confirmUnsafeFirstSignIn = true')
+TRUST_SAVE=$(curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$TRUST_CONFIRMED" | jq -r '.saved // false')
+expect_eq "saving trust-username with confirmation works" "true" "$TRUST_SAVE"
+expect_eq "the confirmed unsafe mode is stored" "trust-username" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.firstSignInMode')"
+
+# A later save that keeps the unsafe mode also needs the flag.
+KEEP_TRUST_CODE=$(curl -s -o "$WORKDIR/http/trust-keep.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$TRUST_UNCONFIRMED")
+expect_eq "keeping trust-username without confirmation is refused" "400" "$KEEP_TRUST_CODE"
+
+# Switching back needs no confirmation.
+BACK_BODY=$(printf '%s' "$DEFAULT_BODY" | jq '.firstSignInMode = "admin-approval"')
+BACK_SAVE=$(curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$BACK_BODY" | jq -r '.saved // false')
+expect_eq "admin approval saves without confirmation" "true" "$BACK_SAVE"
 
 # The redirect URI must not be built from the request's Host header: sign-in
 # refuses to start while the public base URL is empty.
@@ -633,6 +669,59 @@ expect_eq "unlinked account stays unlinked" "0" "$(links_json | jq -r '[.links[]
 IVAN_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "ivan-sub")][0].id // empty')
 reject_pending "$IVAN_PENDING_ID" >/dev/null
 
+# ------------------------------------------------- administrator link guards
+
+# Approving a request that is not in an administrator group onto an
+# administrator account is refused: the approval click must not hand out admin
+# access that the first-link guard would have denied.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-boss true true admin-approval
+sign_in approval-boss "$WORKDIR/http/appr-boss"
+expect_eq "an administrator target is only pending" "true" "$(jq -r '.pending // false' "$WORKDIR/http/appr-boss.complete.json")"
+expect_eq "the administrator account is suggested" "$BOSS_ID" \
+  "$(pending_json | jq -r '[.pending[] | select(.subject == "boss2-sub")][0].suggestedUserId // empty')"
+BOSS_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "boss2-sub")][0].id // empty')
+ADMIN_APPROVE=$(approve_pending "$BOSS_PENDING_ID" "$BOSS_ID")
+expect_eq "approving onto an administrator without an admin group is refused" "403" "$ADMIN_APPROVE"
+expect_eq "the administrator approval refusal is distinct" "administrator-needs-admin-group" \
+  "$(jq -r '.reason // empty' "$WORKDIR/http/approve.json")"
+expect_eq "the refused administrator approval created no link" "0" \
+  "$(links_json | jq -r '[.links[] | select(.subject == "boss2-sub")] | length')"
+expect_eq "the refused approval left the administrator account alone" "true" "$(is_admin "$BOSS_ID")"
+
+# The same approval is allowed when the request really is in an admin group.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-owner true true admin-approval
+sign_in approval-owner "$WORKDIR/http/appr-owner"
+OWNER_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "owner-sub")][0].id // empty')
+OWNER_APPROVE=$(approve_pending "$OWNER_PENDING_ID" "$OWNER_ID")
+expect_eq "approving an admin-group request onto an administrator is allowed" "200" "$OWNER_APPROVE"
+expect_eq "the administrator approval made the link" "true" \
+  "$(links_json | jq -r '[.links[] | select(.subject == "owner-sub" and .userId == "'"$OWNER_ID"'")] | length == 1')"
+
+# A direct link has no provider groups to check, so targeting an administrator
+# requires the explicit confirmation flag and is refused without it.
+DIRECT_ADMIN_BODY=$(jq -n --arg subject "direct-boss-sub" --arg userId "$BOSS_ID" \
+  '{subject: $subject, userId: $userId}')
+DIRECT_ADMIN_CODE=$(curl -s -o "$WORKDIR/http/direct-admin.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/link" "${ADMIN_AUTH[@]}" -d "$DIRECT_ADMIN_BODY")
+expect_eq "a direct link to an administrator needs confirmation" "403" "$DIRECT_ADMIN_CODE"
+expect_eq "the direct administrator refusal is distinct" "administrator-confirmation-required" \
+  "$(jq -r '.reason // empty' "$WORKDIR/http/direct-admin.json")"
+expect_eq "the refused direct link created no link" "0" \
+  "$(links_json | jq -r '[.links[] | select(.subject == "direct-boss-sub")] | length')"
+
+DIRECT_ADMIN_CONFIRMED=$(printf '%s' "$DIRECT_ADMIN_BODY" | jq '.confirmAdministrator = true')
+DIRECT_ADMIN_OK=$(curl -s -o "$WORKDIR/http/direct-admin-ok.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/link" "${ADMIN_AUTH[@]}" -d "$DIRECT_ADMIN_CONFIRMED")
+expect_eq "a confirmed direct administrator link is allowed" "200" "$DIRECT_ADMIN_OK"
+expect_eq "the confirmed direct administrator link was made" "true" \
+  "$(jq -r '.linked // false' "$WORKDIR/http/direct-admin-ok.json")"
+
+GUARD_AUDIT=$(curl -s "$JF/sso/admin/audit" "${ADMIN_AUTH[@]}")
+expect_eq "audit records the refused administrator approval" "true" \
+  "$(printf '%s' "$GUARD_AUDIT" | jq -r '[.entries[] | select(.event == "approval-refused" and .detail == "AdministratorNeedsAdminGroup")] | length > 0')"
+expect_eq "audit records the refused administrator link" "true" \
+  "$(printf '%s' "$GUARD_AUDIT" | jq -r '[.entries[] | select(.event == "link-refused" and .detail == "AdministratorConfirmationRequired")] | length > 0')"
+
 # ------------------------------------------------------------ Quick Connect
 
 configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
@@ -689,6 +778,9 @@ TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\
 expect_eq "test connection works" "true" "$(printf '%s' "$TEST" | jq -r '.ok')"
 expect_contains "test connection finds the authorize endpoint" "$(printf '%s' "$TEST" | jq -r '.authorizationEndpoint')" "/authorize"
 expect_eq "test connection reports its email_verified check" "true" "$(printf '%s' "$TEST" | jq -r 'has("advertisesEmailVerified")')"
+expect_eq "test connection sees email_verified is not advertised" "false" "$(printf '%s' "$TEST" | jq -r '.advertisesEmailVerified')"
+expect_contains "test connection hints to turn the requirement off" \
+  "$(printf '%s' "$TEST" | jq -r '.emailVerifiedHint // empty')" "Require a verified e-mail"
 
 BAD_TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\"http://$MOCK_IP:9/nope\"}")
 expect_contains "failed connection test explains itself" "$(printf '%s' "$BAD_TEST" | jq -r '.error')" "Could not load the discovery document"

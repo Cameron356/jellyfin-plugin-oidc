@@ -83,9 +83,15 @@
                 An identity with no link is not signed in. It waits for you to choose the Jellyfin account.
               </div>
               <div class="notice bad" id="mode-warning" hidden>
-                <strong>Unsafe:</strong> anyone who can rename their provider account to another user's name can be
-                signed in as that Jellyfin user. Only use this when your provider does not let users change their own
-                username.
+                <strong>Unsafe:</strong> everyone who can rename their provider account can claim any Jellyfin account
+                that has not been linked yet, just by using that account's name on their first sign-in. Only use this
+                when your provider does not let users change their own username.
+              </div>
+              <div class="inputContainer" id="trust-confirm-container" hidden>
+                <label class="inputLabel inputLabelUnfocused" for="trustConfirm">
+                  Type <strong>I understand</strong> to save this mode
+                </label>
+                <input id="trustConfirm" is="emby-input" type="text" autocomplete="off" placeholder="I understand" />
               </div>
             </div>
 
@@ -205,6 +211,16 @@
           <div class="inputContainer">
             <label class="inputLabel inputLabelUnfocused" for="link-user">Jellyfin user</label>
             <select id="link-user" class="emby-select"></select>
+          </div>
+          <div class="inputContainer" id="link-admin-confirm-container" hidden>
+            <label class="inputLabel inputLabelUnfocused" for="link-admin-confirm">
+              Type <strong id="link-admin-name"></strong> to confirm the administrator link
+            </label>
+            <input id="link-admin-confirm" is="emby-input" type="text" autocomplete="off" />
+            <div class="fieldDescription">
+              This account is an administrator. Linking a provider identity to it gives that person administrator
+              access. Type the account name exactly to confirm.
+            </div>
           </div>
           <button is="emby-button" id="add-link" type="button" class="raised button-submit">
             <span>Add link</span>

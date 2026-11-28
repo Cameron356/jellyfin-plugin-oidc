@@ -42,8 +42,10 @@ export default function (view) {
   function toggleModeWarning() {
     const unsafe = q("firstSignInMode").value === "trust-username";
     q("mode-warning").hidden = !unsafe;
+    q("trust-confirm-container").hidden = !unsafe;
+    if (!unsafe) q("trustConfirm").value = "";
     q("mode-description").textContent = unsafe
-      ? "The username claim finds the Jellyfin account on the first sign-in. Only safe when users cannot rename themselves at the provider."
+      ? "The username claim finds the Jellyfin account on the first sign-in. Every unlinked account is claimable by name."
       : "An identity with no link is not signed in. It waits for you to choose the Jellyfin account.";
   }
 
@@ -59,6 +61,7 @@ export default function (view) {
     q("adminGroups").value = arrayToLines(config.adminGroups);
     q("buttonText").value = config.buttonText || "";
     q("firstSignInMode").value = config.firstSignInMode === "trust-username" ? "trust-username" : "admin-approval";
+    q("trustConfirm").value = "";
     q("allowCreate").checked = !!config.allowCreatingNewUsers;
     allowCreating = !!config.allowCreatingNewUsers;
     q("requireVerifiedEmail").checked = config.requireVerifiedEmail !== false;
@@ -93,6 +96,8 @@ export default function (view) {
       adminGroups: linesToArray(q("adminGroups").value),
       buttonText: q("buttonText").value.trim(),
       firstSignInMode: q("firstSignInMode").value,
+      confirmUnsafeFirstSignIn:
+        q("firstSignInMode").value === "trust-username" && q("trustConfirm").value.trim() === "I understand",
       allowCreatingNewUsers: q("allowCreate").checked,
       requireVerifiedEmail: q("requireVerifiedEmail").checked,
       allowInsecureCookies: q("allowInsecureCookies").checked,
@@ -156,11 +161,25 @@ export default function (view) {
       option.textContent = user.username + userFlags(user);
       select.appendChild(option);
     });
+    toggleLinkAdminConfirm();
+  }
+
+  function selectedLinkUser() {
+    const select = q("link-user");
+    return users.find((user) => String(user.id) === String(select.value));
+  }
+
+  function toggleLinkAdminConfirm() {
+    const user = selectedLinkUser();
+    const administrator = !!user && user.isAdministrator;
+    q("link-admin-confirm-container").hidden = !administrator;
+    q("link-admin-name").textContent = administrator ? user.username : "";
+    if (!administrator) q("link-admin-confirm").value = "";
   }
 
   function userFlags(user) {
     const flags = [];
-    if (user.isAdministrator) flags.push("admin");
+    if (user.isAdministrator) flags.push("administrator");
     if (user.isDisabled) flags.push("disabled");
     return flags.length ? " (" + flags.join(", ") + ")" : "";
   }
@@ -264,6 +283,19 @@ export default function (view) {
         select.appendChild(create);
       }
       chooser.appendChild(select);
+
+      const adminNote = document.createElement("div");
+      adminNote.className = "fieldDescription";
+      adminNote.style.color = "#ff8b8b";
+      adminNote.textContent =
+        "This account is an administrator. Approval is refused unless the request's provider groups include an administrator group.";
+      const updateAdminNote = () => {
+        const chosen = users.find((user) => String(user.id) === String(select.value));
+        adminNote.hidden = !(chosen && chosen.isAdministrator);
+      };
+      select.addEventListener("change", updateAdminNote);
+      updateAdminNote();
+      chooser.appendChild(adminNote);
       row.appendChild(chooser);
 
       const actions = document.createElement("td");
@@ -306,6 +338,7 @@ export default function (view) {
 
   q("buttonText").addEventListener("input", updateSnippet);
   q("firstSignInMode").addEventListener("change", toggleModeWarning);
+  q("link-user").addEventListener("change", toggleLinkAdminConfirm);
   q("allowCreate").addEventListener("change", () => {
     allowCreating = q("allowCreate").checked;
   });
@@ -406,6 +439,11 @@ export default function (view) {
 
   q("oidc-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (q("firstSignInMode").value === "trust-username" && q("trustConfirm").value.trim() !== "I understand") {
+      showStatus("Type I understand to save the trust-username mode.", true);
+      return;
+    }
+
     showStatus("Saving…", false);
     try {
       const response = await ApiClient.ajax({
@@ -458,7 +496,9 @@ export default function (view) {
         "Claims: " + ((result.claimsSupported || []).length ? result.claimsSupported.join(", ") : "(not advertised)"),
         "Advertises email_verified: " + (result.advertisesEmailVerified ? "yes" : "no"),
       ];
-      if (!result.advertisesEmailVerified) {
+      if (result.emailVerifiedHint) {
+        lines.push("Hint: " + result.emailVerifiedHint);
+      } else if (!result.advertisesEmailVerified) {
         lines.push("Note: if the provider never sends email_verified, turn off \"Require a verified e-mail address\".");
       }
       if (result.warning) {
@@ -482,6 +522,14 @@ export default function (view) {
       return;
     }
 
+    const user = selectedLinkUser();
+    const administrator = !!user && user.isAdministrator;
+    if (administrator && q("link-admin-confirm").value.trim() !== user.username) {
+      status.style.color = "#ff8b8b";
+      status.textContent = "Type the administrator account name to confirm this link.";
+      return;
+    }
+
     status.textContent = "Adding…";
     try {
       const response = await ApiClient.ajax({
@@ -491,6 +539,7 @@ export default function (view) {
           issuer: q("link-issuer").value.trim(),
           subject: q("link-subject").value.trim(),
           userId: userId,
+          confirmAdministrator: administrator,
         }),
         contentType: "application/json",
       });
@@ -503,6 +552,8 @@ export default function (view) {
 
       status.textContent = "Linked " + (result.username || "the account") + ".";
       q("link-subject").value = "";
+      q("link-admin-confirm").value = "";
+      toggleLinkAdminConfirm();
       await loadLinks();
       await loadAudit();
     } catch (error) {
