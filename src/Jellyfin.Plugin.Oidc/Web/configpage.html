@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Single sign-on (OIDC)</title>
+  </head>
+  <body>
+    <div
+      id="oidc-config-page"
+      data-role="page"
+      class="page type-interior pluginConfigurationPage"
+      data-controller="__plugin/OIDC.js"
+    >
+      <div data-role="content">
+        <div class="content-primary">
+          <h2>Single sign-on (OIDC)</h2>
+          <p class="fieldDescription">
+            Users sign in through any OpenID Connect provider. Password sign-in keeps working as before.
+          </p>
+
+          <form id="oidc-form" autocomplete="off">
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="issuer">Issuer URL</label>
+              <input id="issuer" is="emby-input" type="url" placeholder="https://auth.example.com" />
+              <div class="fieldDescription">The provider's base URL. The plugin reads <code>/.well-known/openid-configuration</code> from it.</div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="clientId">Client ID</label>
+              <input id="clientId" is="emby-input" type="text" />
+              <div class="fieldDescription">Redirect URI to register at the provider: <code id="redirect-uri"></code></div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="clientSecret">Client secret</label>
+              <input id="clientSecret" is="emby-input" type="password" autocomplete="new-password" />
+              <div class="fieldDescription" id="secret-state">Leave blank for a public client that uses PKCE only.</div>
+              <label class="checkboxContainer">
+                <input id="clearSecret" is="emby-checkbox" type="checkbox" />
+                <span>Remove the stored secret</span>
+              </label>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="scopes">Scopes</label>
+              <input id="scopes" is="emby-input" type="text" placeholder="openid profile email" />
+              <div class="fieldDescription">Space separated. <code>openid</code> is always requested.</div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="usernameClaim">Username claim</label>
+              <input id="usernameClaim" is="emby-input" type="text" placeholder="preferred_username" />
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="groupsClaim">Groups claim</label>
+              <input id="groupsClaim" is="emby-input" type="text" placeholder="groups" />
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="allowedGroups">Allowed groups (one per line)</label>
+              <textarea id="allowedGroups" class="emby-textarea" rows="4"></textarea>
+              <div class="fieldDescription">Empty means nobody may sign in. Group names are case-insensitive.</div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="adminGroups">Administrator groups (one per line)</label>
+              <textarea id="adminGroups" class="emby-textarea" rows="3"></textarea>
+              <div class="fieldDescription">Members are granted the administrator flag. Nobody is ever demoted by this plugin.</div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="buttonText">Login button text</label>
+              <input id="buttonText" is="emby-input" type="text" placeholder="Sign in with single sign-on" />
+            </div>
+
+            <div class="inputContainer">
+              <label class="checkboxContainer">
+                <input id="allowCreate" is="emby-checkbox" type="checkbox" />
+                <span>Allow creating new Jellyfin users on first sign-in</span>
+              </label>
+              <div class="fieldDescription">Off by default. When off, unknown usernames are refused and logged.</div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="publicBaseUrl">Public base URL override</label>
+              <input id="publicBaseUrl" is="emby-input" type="url" placeholder="https://jellyfin.example.com" />
+              <div class="fieldDescription">Only needed behind a reverse proxy that changes the scheme or host.</div>
+            </div>
+
+            <div>
+              <button is="emby-button" id="save" type="submit" class="raised button-submit">
+                <span>Save</span>
+              </button>
+              <button is="emby-button" id="test" type="button" class="raised button-alt">
+                <span>Test connection</span>
+              </button>
+              <span id="save-status" class="fieldDescription"></span>
+            </div>
+          </form>
+
+          <div id="test-result" class="notice" hidden></div>
+
+          <h2>Recent activity</h2>
+          <p class="fieldDescription">The last 100 sign-ins, refusals and TV links since the server started. Never contains tokens or codes.</p>
+          <button is="emby-button" id="refresh-audit" type="button" class="raised button-alt">
+            <span>Refresh</span>
+          </button>
+          <table class="detailTable" style="margin-top: 1em">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Event</th>
+                <th>User</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+
+          <h2>Sign-in button</h2>
+          <p class="fieldDescription">
+            Add this to Dashboard &rarr; General &rarr; Branding &rarr; Login disclaimer. It is plain HTML, so it is safe to paste:
+          </p>
+          <pre id="branding-snippet" style="white-space: pre-wrap; background: #101218; padding: 1em; border-radius: 8px"></pre>
+          <p class="fieldDescription">
+            TVs can link themselves by visiting <code id="link-url"></code>.
+          </p>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

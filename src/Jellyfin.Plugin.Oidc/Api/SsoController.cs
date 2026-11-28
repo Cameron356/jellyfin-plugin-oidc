@@ -1,0 +1,602 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Security.Claims;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Duende.IdentityModel.Client;
+using Duende.IdentityModel.OidcClient;
+using Jellyfin.Plugin.Oidc.Auth;
+using Jellyfin.Plugin.Oidc.Web;
+using MediaBrowser.Common.Extensions;
+using MediaBrowser.Controller.Authentication;
+using MediaBrowser.Controller.QuickConnect;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.Oidc.Api;
+
+/// <summary>
+/// The public sign-in and TV-link endpoints.
+/// </summary>
+[ApiController]
+[AllowAnonymous]
+[Route("sso")]
+public class SsoController : ControllerBase
+{
+    private const string LoginCookie = "jellyfin_oidc_login";
+    private const string SessionCookie = "jellyfin_oidc_session";
+    private static readonly TimeSpan LoginLifetime = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan SessionLifetime = TimeSpan.FromMinutes(15);
+
+    private readonly LoginStateStore _logins;
+    private readonly SessionTokenService _sessionTokens;
+    private readonly LinkRateLimits _rateLimits;
+    private readonly SignInService _signIn;
+    private readonly IQuickConnect _quickConnect;
+    private readonly AuditLog _audit;
+    private readonly ILogger<SsoController> _log;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SsoController"/> class.
+    /// </summary>
+    /// <param name="logins">Pending login store.</param>
+    /// <param name="sessionTokens">Signed cookie service.</param>
+    /// <param name="rateLimits">Link rate limits.</param>
+    /// <param name="signIn">Sign-in policy service.</param>
+    /// <param name="quickConnect">Quick Connect service.</param>
+    /// <param name="audit">Audit log.</param>
+    /// <param name="log">Logger.</param>
+    public SsoController(
+        LoginStateStore logins,
+        SessionTokenService sessionTokens,
+        LinkRateLimits rateLimits,
+        SignInService signIn,
+        IQuickConnect quickConnect,
+        AuditLog audit,
+        ILogger<SsoController> log)
+    {
+        _logins = logins;
+        _sessionTokens = sessionTokens;
+        _rateLimits = rateLimits;
+        _signIn = signIn;
+        _quickConnect = quickConnect;
+        _audit = audit;
+        _log = log;
+    }
+
+    private static PluginConfiguration? Configuration => OidcPlugin.Instance?.Configuration;
+
+    /// <summary>
+    /// Starts a sign-in and redirects to the identity provider.
+    /// </summary>
+    /// <param name="returnUrl">Local path to return to afterwards.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A redirect to the provider.</returns>
+    [HttpGet("start")]
+    public async Task<IActionResult> Start([FromQuery] string? returnUrl, CancellationToken cancellationToken)
+    {
+        var configuration = Configuration;
+        if (configuration is null || !configuration.IsConfigured)
+        {
+            return Html(StatusCodes.Status503ServiceUnavailable, Pages.Message(
+                "Single sign-on is not set up",
+                "The server owner has not configured an identity provider yet."));
+        }
+
+        var safeReturn = NormalizeReturnUrl(returnUrl);
+        try
+        {
+            var baseUrl = GetBaseUrl(configuration);
+            var options = OidcOptionsFactory.Create(configuration, baseUrl + "/sso/callback");
+            var client = new OidcClient(options);
+            var nonce = Tokens.Random(32);
+            var state = await client.PrepareLoginAsync(new Parameters { { "nonce", nonce } }, cancellationToken).ConfigureAwait(false);
+            if (state.IsError || string.IsNullOrEmpty(state.StartUrl))
+            {
+                _log.LogWarning("OIDC start failed: {Error}", state.Error);
+                return Html(StatusCodes.Status502BadGateway, Pages.Message(
+                    "Could not start sign-in",
+                    "The identity provider did not answer correctly. Ask the server owner to check the single sign-on settings."));
+            }
+
+            var handle = _logins.Add(new LoginStateEntry
+            {
+                State = state,
+                Nonce = nonce,
+                ReturnUrl = safeReturn,
+                ExpiresAt = DateTimeOffset.UtcNow.Add(LoginLifetime),
+            });
+
+            Response.Cookies.Append(LoginCookie, handle, CookieOptions(LoginLifetime));
+            NoStore();
+            return Redirect(state.StartUrl);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException or TaskCanceledException)
+        {
+            _log.LogWarning("OIDC start error: {Type}", ex.GetType().Name);
+            return Html(StatusCodes.Status502BadGateway, Pages.Message(
+                "Could not reach the identity provider",
+                "The identity provider is not reachable right now. Ask the server owner to check the single sign-on settings."));
+        }
+    }
+
+    /// <summary>
+    /// Provider callback. Renders a page that asks the server to finish the flow.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The completion page.</returns>
+    [HttpGet("callback")]
+    public IActionResult Callback(CancellationToken cancellationToken)
+    {
+        NoStore();
+        var handle = Request.Cookies[LoginCookie];
+        if (!_logins.TryGet(handle, out var entry))
+        {
+            return Html(StatusCodes.Status400BadRequest, Pages.Message(
+                "Sign-in expired",
+                "Your sign-in session expired or was already used. Please start again."));
+        }
+
+        var providerError = Request.Query["error"].ToString();
+        if (!string.IsNullOrEmpty(providerError))
+        {
+            _audit.Add("refused", null, "provider:" + providerError);
+            _log.LogWarning("OIDC provider returned an error: {Error}", providerError);
+            return Html(StatusCodes.Status403Forbidden, Pages.Message(
+                "Sign-in was refused",
+                "The identity provider did not complete the sign-in. Please try again."));
+        }
+
+        var state = Request.Query["state"].ToString();
+        if (string.IsNullOrEmpty(state) || !string.Equals(state, entry.State.State, StringComparison.Ordinal))
+        {
+            _audit.Add("refused", null, RefusalReason.InvalidState.ToString());
+            _log.LogWarning("OIDC callback state mismatch");
+            return Html(StatusCodes.Status400BadRequest, Pages.Message(
+                "Sign-in expired",
+                "The sign-in response did not match this browser session. Please start again."));
+        }
+
+        if (string.IsNullOrEmpty(Request.Query["code"]))
+        {
+            return Html(StatusCodes.Status400BadRequest, Pages.Message(
+                "Sign-in failed",
+                "The identity provider did not return a sign-in code."));
+        }
+
+        entry.CallbackQuery = Request.QueryString.Value?.TrimStart('?');
+        return Html(StatusCodes.Status200OK, Pages.Callback(handle!, entry.ReturnUrl));
+    }
+
+    /// <summary>
+    /// Finishes a sign-in: exchanges the code, validates the tokens, applies the
+    /// policy and returns a normal Jellyfin session token to the page.
+    /// </summary>
+    /// <param name="request">The browser details.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Session details as JSON, or a friendly refusal.</returns>
+    [HttpPost("complete")]
+    public async Task<IActionResult> Complete([FromBody] CompleteRequest request, CancellationToken cancellationToken)
+    {
+        NoStore();
+        var configuration = Configuration;
+        if (configuration is null || !configuration.IsConfigured)
+        {
+            return JsonError(StatusCodes.Status503ServiceUnavailable, "Single sign-on is not set up on this server.");
+        }
+
+        var cookieHandle = Request.Cookies[LoginCookie];
+        if (string.IsNullOrEmpty(request.Handle)
+            || string.IsNullOrEmpty(cookieHandle)
+            || !string.Equals(request.Handle, cookieHandle, StringComparison.Ordinal))
+        {
+            return JsonError(StatusCodes.Status400BadRequest, RefusalMessages.Friendly(RefusalReason.InvalidState));
+        }
+
+        if (!_logins.TryTake(request.Handle, out var entry) || string.IsNullOrEmpty(entry.CallbackQuery))
+        {
+            return JsonError(StatusCodes.Status400BadRequest, RefusalMessages.Friendly(RefusalReason.InvalidState));
+        }
+
+        Response.Cookies.Delete(LoginCookie, new CookieOptions { Path = "/sso" });
+
+        LoginResult result;
+        OidcClient client;
+        try
+        {
+            var baseUrl = GetBaseUrl(configuration);
+            var options = OidcOptionsFactory.Create(configuration, baseUrl + "/sso/callback");
+            client = new OidcClient(options);
+            result = await client.ProcessResponseAsync(entry.CallbackQuery, entry.State, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogWarning("OIDC token exchange failed: {Type}: {Message}", ex.GetType().Name, ex.Message);
+            _audit.Add("refused", null, RefusalReason.ProviderError.ToString());
+            return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.ProviderError));
+        }
+
+        if (result.IsError || result.User is null)
+        {
+            _log.LogWarning("OIDC token validation failed: {Error}", result.Error);
+            _audit.Add("refused", null, RefusalReason.ProviderError.ToString());
+            return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.ProviderError));
+        }
+
+        var principal = result.User;
+        var nonce = ClaimsReader.GetString(principal, "nonce");
+        if (!string.Equals(nonce, entry.Nonce, StringComparison.Ordinal))
+        {
+            _log.LogWarning("OIDC nonce mismatch");
+            _audit.Add("refused", null, RefusalReason.InvalidState.ToString());
+            return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.InvalidState));
+        }
+
+        var issuer = ClaimsReader.GetString(principal, "iss");
+        if (!string.Equals(
+                OidcOptionsFactory.NormalizeIssuer(issuer),
+                OidcOptionsFactory.NormalizeIssuer(configuration.Issuer),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            _log.LogWarning("OIDC issuer mismatch");
+            _audit.Add("refused", null, RefusalReason.ProviderError.ToString());
+            return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.ProviderError));
+        }
+
+        var username = ClaimsReader.GetString(principal, configuration.UsernameClaim);
+        var groups = ClaimsReader.GetGroups(principal, configuration.GroupsClaim);
+        var emailVerified = ClaimsReader.GetBoolean(principal, "email_verified");
+
+        // Some providers only put profile claims in the userinfo response. Only
+        // ask for it when something we need is missing.
+        if ((string.IsNullOrWhiteSpace(username) || groups.Count == 0 || emailVerified is null)
+            && !string.IsNullOrEmpty(result.AccessToken))
+        {
+            try
+            {
+                var userInfo = await client.GetUserInfoAsync(result.AccessToken, cancellationToken).ConfigureAwait(false);
+                if (!userInfo.IsError && userInfo.Claims is not null)
+                {
+                    username ??= ClaimsReader.GetString(userInfo.Claims, configuration.UsernameClaim);
+                    if (groups.Count == 0)
+                    {
+                        groups = ClaimsReader.GetGroups(userInfo.Claims, configuration.GroupsClaim);
+                    }
+
+                    emailVerified ??= ClaimsReader.GetBoolean(userInfo.Claims, "email_verified");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogDebug("OIDC userinfo lookup failed: {Type}", ex.GetType().Name);
+            }
+        }
+
+        var outcome = await _signIn.SignInAsync(
+            username,
+            groups,
+            emailVerified,
+            SafeValue(request.DeviceId, Tokens.Random(12), 128),
+            SafeValue(request.DeviceName, "Web Browser", 128),
+            SafeValue(request.AppName, "Jellyfin Web", 128),
+            SafeValue(request.AppVersion, "web", 64),
+            HttpContext.Connection.RemoteIpAddress?.ToString(),
+            configuration,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!outcome.Success || outcome.AuthenticationResult is null)
+        {
+            return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(outcome.Reason));
+        }
+
+        var auth = outcome.AuthenticationResult;
+        var cookie = _sessionTokens.CreateCookie(auth.User.Id, auth.User.Name, DateTimeOffset.UtcNow, SessionLifetime);
+        Response.Cookies.Append(SessionCookie, cookie, CookieOptions(SessionLifetime));
+
+        return new JsonResult(new
+        {
+            accessToken = auth.AccessToken,
+            serverId = auth.ServerId,
+            user = new
+            {
+                id = auth.User.Id,
+                name = auth.User.Name,
+                serverId = auth.User.ServerId,
+            },
+            redirect = entry.ReturnUrl,
+        });
+    }
+
+    /// <summary>
+    /// The TV-link page.
+    /// </summary>
+    /// <returns>HTML.</returns>
+    [HttpGet("link")]
+    public IActionResult Link()
+    {
+        NoStore();
+        var configuration = Configuration!;
+        var buttonText = string.IsNullOrWhiteSpace(configuration.ButtonText) ? "Sign in" : configuration.ButtonText;
+        if (!TryGetSession(out var session))
+        {
+            return Html(StatusCodes.Status200OK, Pages.LinkSignIn(buttonText));
+        }
+
+        return Html(StatusCodes.Status200OK, Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session)));
+    }
+
+    /// <summary>
+    /// Clears the link session.
+    /// </summary>
+    /// <returns>A redirect back to the link page.</returns>
+    [HttpGet("link/logout")]
+    public IActionResult LinkLogout()
+    {
+        Response.Cookies.Delete(SessionCookie, new CookieOptions { Path = "/sso" });
+        return Redirect("/sso/link");
+    }
+
+    /// <summary>
+    /// Looks up which device is waiting for a code, so the page can ask for
+    /// confirmation. Read-only and rate limited.
+    /// </summary>
+    /// <param name="request">The code.</param>
+    /// <returns>Device details as JSON.</returns>
+    [HttpPost("link/lookup")]
+    public IActionResult LinkLookup([FromBody] CodeRequest request)
+    {
+        NoStore();
+        if (!TryGetSession(out var session))
+        {
+            return new JsonResult(new { found = false, message = "Please sign in first." }) { StatusCode = StatusCodes.Status401Unauthorized };
+        }
+
+        if (!AllowAttempt(session, out var limitMessage))
+        {
+            return new JsonResult(new { found = false, message = limitMessage }) { StatusCode = StatusCodes.Status429TooManyRequests };
+        }
+
+        var code = (request.Code ?? string.Empty).Trim();
+        if (!IsSixDigits(code))
+        {
+            return new JsonResult(new { found = false, message = "Enter the 6-digit code shown on the TV." }) { StatusCode = StatusCodes.Status400BadRequest };
+        }
+
+        if (!QuickConnectInspector.TryGetPendingRequest(_quickConnect, code, out var pending) || pending is null)
+        {
+            return new JsonResult(new { found = false, message = "That code was not found or has expired. Check the TV and try again." });
+        }
+
+        return new JsonResult(new
+        {
+            found = true,
+            device = QuickConnectInspector.DescribeDevice(pending),
+            app = pending.AppName,
+            alreadyAuthorized = pending.Authenticated,
+        });
+    }
+
+    /// <summary>
+    /// Authorizes a Quick Connect code for the signed-in user.
+    /// </summary>
+    /// <param name="request">The code and CSRF token.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An HTML result page.</returns>
+    [HttpPost("link")]
+    public async Task<IActionResult> LinkSubmit([FromForm] LinkRequest request, CancellationToken cancellationToken)
+    {
+        NoStore();
+        if (!TryGetSession(out var session))
+        {
+            return Html(StatusCodes.Status401Unauthorized, Pages.Message(
+                "Please sign in first",
+                "Sign in again, then enter the code from your TV.",
+                buttonText: "Sign in",
+                buttonUrl: "/sso/start?returnUrl=" + Uri.EscapeDataString("/sso/link")));
+        }
+
+        if (!_sessionTokens.ValidateCsrfToken(session, request.Csrf))
+        {
+            return Html(StatusCodes.Status400BadRequest, Pages.LinkResult(false, "The form expired. Please reload the page and try again."));
+        }
+
+        if (!AllowAttempt(session, out var limitMessage))
+        {
+            return Html(StatusCodes.Status429TooManyRequests, Pages.LinkResult(false, limitMessage));
+        }
+
+        var code = (request.Code ?? string.Empty).Trim();
+        if (!IsSixDigits(code))
+        {
+            return Html(StatusCodes.Status400BadRequest, Pages.LinkResult(false, "Enter the 6-digit code shown on the TV."));
+        }
+
+        var device = "your TV";
+        if (QuickConnectInspector.TryGetPendingRequest(_quickConnect, code, out var pending) && pending is not null)
+        {
+            device = QuickConnectInspector.DescribeDevice(pending);
+        }
+
+        try
+        {
+            var ok = await _quickConnect.AuthorizeRequest(session.UserId, code).ConfigureAwait(false);
+            if (!ok)
+            {
+                return Html(StatusCodes.Status200OK, Pages.LinkResult(false, "The server did not confirm the link. Try again from the TV."));
+            }
+
+            _audit.Add("tv-link", session.Username, device);
+            _log.LogInformation("Quick Connect linked: user {User}, device {Device}", session.Username, device);
+            return Html(StatusCodes.Status200OK, Pages.LinkResult(true, $"{device} is now signed in as {session.Username}. You can go back to the TV."));
+        }
+        catch (ResourceNotFoundException)
+        {
+            _audit.Add("tv-link-failed", session.Username, "code-not-found");
+            _log.LogInformation("Quick Connect link failed for {User}: code not found or expired", session.Username);
+            return Html(StatusCodes.Status200OK, Pages.LinkResult(false, "That code was not found or has expired. Check the TV for the current code and try again."));
+        }
+        catch (InvalidOperationException)
+        {
+            _audit.Add("tv-link-failed", session.Username, "already-authorized");
+            return Html(StatusCodes.Status200OK, Pages.LinkResult(false, "That code has already been used. The TV should be signed in already."));
+        }
+        catch (AuthenticationException)
+        {
+            _audit.Add("tv-link-failed", session.Username, "quick-connect-disabled");
+            return Html(StatusCodes.Status503ServiceUnavailable, Pages.LinkResult(false, "Quick Connect is disabled on this server. Ask the server owner to enable it."));
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("Quick Connect link error: {Type}", ex.GetType().Name);
+            _audit.Add("tv-link-failed", session.Username, "error");
+            return Html(StatusCodes.Status200OK, Pages.LinkResult(false, "Something went wrong on the server. Try again."));
+        }
+    }
+
+    private bool TryGetSession(out LinkSession session) =>
+        _sessionTokens.TryValidate(Request.Cookies[SessionCookie], DateTimeOffset.UtcNow, out session);
+
+    private bool AllowAttempt(LinkSession session, out string message)
+    {
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (!_rateLimits.PerUser.TryAcquire(session.UserId.ToString("D")))
+        {
+            message = "Too many attempts. Wait a few minutes and try again.";
+            return false;
+        }
+
+        if (!_rateLimits.PerIp.TryAcquire(ip))
+        {
+            message = "Too many attempts from this network. Wait a few minutes and try again.";
+            return false;
+        }
+
+        message = string.Empty;
+        return true;
+    }
+
+    private string GetBaseUrl(PluginConfiguration configuration)
+    {
+        var configured = configuration.PublicBaseUrl?.Trim().TrimEnd('/');
+        if (!string.IsNullOrEmpty(configured))
+        {
+            if (!Uri.TryCreate(configured, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                throw new InvalidOperationException("The public base URL must be an absolute http(s) URL.");
+            }
+
+            return configured;
+        }
+
+        return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
+    }
+
+    private static string NormalizeReturnUrl(string? returnUrl)
+    {
+        const string fallback = "/web/index.html";
+        if (string.IsNullOrWhiteSpace(returnUrl))
+        {
+            return fallback;
+        }
+
+        var value = returnUrl.Trim();
+        if (value.Length > 512
+            || !value.StartsWith('/')
+            || value.StartsWith("//", StringComparison.Ordinal)
+            || value.Contains('\\')
+            || value.Any(char.IsControl))
+        {
+            return fallback;
+        }
+
+        return value;
+    }
+
+    private static string SafeValue(string? value, string fallback, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return fallback;
+        }
+
+        var trimmed = value.Trim();
+        if (trimmed.Any(char.IsControl))
+        {
+            return fallback;
+        }
+
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
+
+    private static bool IsSixDigits(string code) =>
+        code.Length == 6 && code.All(char.IsAsciiDigit);
+
+    private CookieOptions CookieOptions(TimeSpan lifetime) => new()
+    {
+        HttpOnly = true,
+        Secure = Request.IsHttps,
+        SameSite = SameSiteMode.Lax,
+        Path = "/sso",
+        IsEssential = true,
+        MaxAge = lifetime,
+    };
+
+    private void NoStore()
+    {
+        Response.Headers.CacheControl = "no-store";
+        Response.Headers.Pragma = "no-cache";
+    }
+
+    private IActionResult Html(int status, string html) =>
+        new ContentResult { StatusCode = status, Content = html, ContentType = "text/html; charset=utf-8" };
+
+    private IActionResult JsonError(int status, string message) =>
+        new JsonResult(new { message }) { StatusCode = status };
+
+    /// <summary>
+    /// Body of the completion request.
+    /// </summary>
+    public sealed class CompleteRequest
+    {
+        /// <summary>Gets or sets the flow handle.</summary>
+        public string? Handle { get; set; }
+
+        /// <summary>Gets or sets the device id.</summary>
+        public string? DeviceId { get; set; }
+
+        /// <summary>Gets or sets the device name.</summary>
+        public string? DeviceName { get; set; }
+
+        /// <summary>Gets or sets the client name.</summary>
+        public string? AppName { get; set; }
+
+        /// <summary>Gets or sets the client version.</summary>
+        public string? AppVersion { get; set; }
+    }
+
+    /// <summary>
+    /// Body of a code lookup.
+    /// </summary>
+    public sealed class CodeRequest
+    {
+        /// <summary>Gets or sets the code.</summary>
+        public string? Code { get; set; }
+    }
+
+    /// <summary>
+    /// Form body of a link submission.
+    /// </summary>
+    public sealed class LinkRequest
+    {
+        /// <summary>Gets or sets the code.</summary>
+        public string? Code { get; set; }
+
+        /// <summary>Gets or sets the CSRF token.</summary>
+        public string? Csrf { get; set; }
+    }
+}

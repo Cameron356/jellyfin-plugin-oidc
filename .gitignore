@@ -1,0 +1,20 @@
+# Build output
+bin/
+obj/
+publish/
+
+# Test output
+TestResults/
+*.trx
+*.coverage
+
+# Editors / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+
+# Local test leftovers
+*.log

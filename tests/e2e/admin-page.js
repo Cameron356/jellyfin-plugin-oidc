@@ -1,0 +1,72 @@
+// Checks the admin configuration page in a real browser. It signs in with the
+// normal password form (proving password login still works), opens the plugin
+// page inside the web app, tests the connection, reads the audit view and saves.
+// Same prerequisites as browser.js.
+
+const { chromium } = require('playwright-core');
+
+const base = 'http://jfsso-e2e-jellyfin:8096';
+const problems = [];
+
+(async () => {
+  const browser = await chromium.launch({ args: ['--no-sandbox'] });
+  const page = await (await browser.newContext()).newPage();
+  page.on('pageerror', (error) => problems.push('pageerror: ' + error.message));
+  page.on('console', (message) => {
+    if (message.type() === 'error') console.log('console:', message.text());
+  });
+
+  await page.goto(base + '/web/index.html', { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#txtManualName', { timeout: 30000 });
+  await page.fill('#txtManualName', 'admin');
+  await page.fill('#txtManualPassword', 'e2e-admin-pass');
+  await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+  await page.waitForURL((url) => !url.toString().includes('/login'), { timeout: 30000 });
+  console.log('logged in at:', page.url());
+  if (!page.url().includes('/home')) problems.push('password login did not reach home');
+
+  await page.goto(base + '/web/index.html#/configurationpage?name=OIDC', { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#issuer', { timeout: 30000 });
+  await page.waitForFunction(() => (document.querySelector('#issuer') || {}).value?.includes('/alice'), { timeout: 15000 });
+  await page.waitForFunction(() => (document.querySelector('#allowedGroups') || {}).value?.includes('media-users'), { timeout: 15000 });
+  const issuer = await page.inputValue('#issuer');
+  const allowed = await page.inputValue('#allowedGroups');
+  console.log('issuer field:', issuer);
+  console.log('allowed groups field:', allowed.replace(/\n/g, ','));
+  if (!issuer.includes('/alice')) problems.push('settings did not load');
+  if (!allowed.includes('media-users')) problems.push('allowed groups did not load');
+
+  await page.click('#test');
+  await page.waitForFunction(
+    () => {
+      const box = document.querySelector('#test-result');
+      return box && !box.hidden && box.textContent.includes('Discovery OK');
+    },
+    { timeout: 15000 }
+  );
+  console.log('test result:', (await page.locator('#test-result').innerText()).split('\n')[0]);
+
+  const rows = await page.locator('#audit-body tr').count();
+  const firstRow = rows ? await page.locator('#audit-body tr').first().innerText() : '(none)';
+  console.log('audit rows:', rows, '| first:', firstRow.replace(/\n/g, ' '));
+  if (!rows) problems.push('audit table was empty');
+
+  await page.click('#save');
+  await page.waitForFunction(
+    () => (document.querySelector('#save-status') || {}).textContent?.includes('Saved'),
+    { timeout: 15000 }
+  );
+  console.log('save status:', await page.locator('#save-status').innerText());
+
+  await browser.close();
+
+  if (problems.length) {
+    console.log('PROBLEMS:', problems.join('; '));
+    process.exit(1);
+  }
+
+  console.log('ADMIN PAGE E2E OK');
+})().catch((error) => {
+  console.error('FAILED:', error);
+  process.exit(1);
+});

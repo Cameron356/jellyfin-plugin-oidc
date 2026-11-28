@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+#
+# End-to-end test for the OIDC plugin.
+#
+# Starts a throwaway Jellyfin 12.2 and a throwaway mock OIDC provider on a
+# private Docker network. Jellyfin is published on 127.0.0.1 only. Nothing
+# here touches an existing Jellyfin or provider.
+#
+# Usage:
+#   PUBLISH_DIR=/path/to/publish ./tests/e2e/run.sh
+#
+# Environment:
+#   PUBLISH_DIR   directory containing the built plugin DLLs (required)
+#   WORKDIR       scratch directory (default /tmp/jellyfin-oidc-e2e)
+#   JF_PORT       host port for the throwaway Jellyfin (default 18196)
+#   KEEP=1        keep containers and scratch directory for debugging
+#
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PUBLISH_DIR=${PUBLISH_DIR:-}
+WORKDIR=${WORKDIR:-/tmp/jellyfin-oidc-e2e}
+JF_PORT=${JF_PORT:-18196}
+MOCK_IP=${MOCK_IP:-10.243.0.10}
+SUBNET=${SUBNET:-10.243.0.0/24}
+KEEP=${KEEP:-0}
+
+NET=jfsso-e2e
+JF_CONTAINER=jfsso-e2e-jellyfin
+MOCK_CONTAINER=jfsso-e2e-mock
+JF="http://127.0.0.1:$JF_PORT"
+ISSUER_BASE="http://$MOCK_IP:8080"
+CLIENT_ID=jellyfin-oidc-e2e
+ADMIN_USER=admin
+ADMIN_PASS=e2e-admin-pass
+
+PASS=0
+FAIL=0
+RESULTS=()
+
+if [ -z "$PUBLISH_DIR" ] || [ ! -f "$PUBLISH_DIR/Jellyfin.Plugin.Oidc.dll" ]; then
+  echo "PUBLISH_DIR must point at a directory containing Jellyfin.Plugin.Oidc.dll" >&2
+  exit 2
+fi
+
+cleanup() {
+  if [ "$KEEP" = "1" ]; then
+    echo "KEEP=1: leaving containers and $WORKDIR in place"
+    return
+  fi
+  docker rm -f "$JF_CONTAINER" "$MOCK_CONTAINER" >/dev/null 2>&1
+  docker network rm "$NET" >/dev/null 2>&1
+  remove_workdir
+}
+trap cleanup EXIT
+
+remove_workdir() {
+  rm -rf "$WORKDIR" 2>/dev/null && return
+  sudo -n rm -rf "$WORKDIR" 2>/dev/null && return
+  docker run --rm -v "$WORKDIR:/w" --entrypoint sh jellyfin/jellyfin:12.2 \
+    -c 'rm -rf /w/* /w/.[!.]*' >/dev/null 2>&1 || true
+}
+
+record() { # name result detail
+  local name=$1 result=$2 detail=${3:-}
+  if [ "$result" = "ok" ]; then
+    PASS=$((PASS + 1))
+    RESULTS+=("PASS|$name|$detail")
+    printf '[PASS] %s %s\n' "$name" "$detail"
+  else
+    FAIL=$((FAIL + 1))
+    RESULTS+=("FAIL|$name|$detail")
+    printf '[FAIL] %s %s\n' "$name" "$detail"
+  fi
+}
+
+expect_eq() { # name expected actual
+  if [ "$2" = "$3" ]; then record "$1" ok; else record "$1" fail "expected '$2', got '$3'"; fi
+}
+
+expect_contains() { # name haystack needle
+  case "$2" in
+    *"$3"*) record "$1" ok ;;
+    *) record "$1" fail "missing '$3'" ;;
+  esac
+}
+
+expect_not_contains() { # name haystack needle
+  case "$2" in
+    *"$3"*) record "$1" fail "unexpected '$3'" ;;
+    *) record "$1" ok ;;
+  esac
+}
+
+# ---------------------------------------------------------------- mock config
+
+MOCK_CONFIG='{
+  "interactiveLogin": false,
+  "tokenCallbacks": [
+    {"issuerId": "alice", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "alice-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "alice", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "alice-upper", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "alice-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "ALICE", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "bob", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "bob-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "bob", "email_verified": true, "groups": ["outsiders"]}}]},
+    {"issuerId": "ghost", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "ghost-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "ghost", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "dave", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "dave-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "dave", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "erin", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "erin-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "erin", "email_verified": false, "groups": ["media-users"]}}]},
+    {"issuerId": "carol", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "carol-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "carol", "email_verified": true, "groups": ["media-users", "admins"]}}]},
+    {"issuerId": "newbie", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "newbie-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "newbie", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "missing-name", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "nameless-sub", "aud": ["jellyfin-oidc-e2e"], "email_verified": true, "groups": ["media-users"]}}]}
+  ]
+}'
+
+# ---------------------------------------------------------------- start stack
+
+docker rm -f "$JF_CONTAINER" "$MOCK_CONTAINER" >/dev/null 2>&1
+docker network rm "$NET" >/dev/null 2>&1
+remove_workdir
+mkdir -p "$WORKDIR/jf/config/plugins/OIDC" "$WORKDIR/jf/cache" "$WORKDIR/http"
+printf '%s' "$MOCK_CONFIG" > "$WORKDIR/mock-config.json"
+
+cp "$PUBLISH_DIR/Jellyfin.Plugin.Oidc.dll" \
+   "$PUBLISH_DIR/Duende.IdentityModel.dll" \
+   "$PUBLISH_DIR/Duende.IdentityModel.OidcClient.dll" \
+   "$PUBLISH_DIR/Microsoft.IdentityModel.Abstractions.dll" \
+   "$PUBLISH_DIR/Microsoft.IdentityModel.JsonWebTokens.dll" \
+   "$PUBLISH_DIR/Microsoft.IdentityModel.Logging.dll" \
+   "$PUBLISH_DIR/Microsoft.IdentityModel.Tokens.dll" \
+   "$PUBLISH_DIR/Microsoft.Bcl.Cryptography.dll" \
+   "$WORKDIR/jf/config/plugins/OIDC/"
+
+docker network create --subnet "$SUBNET" "$NET" >/dev/null || exit 3
+
+docker run -d --name "$MOCK_CONTAINER" --network "$NET" --ip "$MOCK_IP" \
+  -e JSON_CONFIG="$(cat "$WORKDIR/mock-config.json")" \
+  ghcr.io/navikt/mock-oauth2-server:6.1.1 >/dev/null || exit 3
+
+docker run -d --name "$JF_CONTAINER" --network "$NET" \
+  -p "127.0.0.1:$JF_PORT:8096" \
+  -v "$WORKDIR/jf/config:/config" \
+  -v "$WORKDIR/jf/cache:/cache" \
+  jellyfin/jellyfin:12.2 >/dev/null || exit 3
+
+echo "Waiting for the mock provider…"
+for _ in $(seq 1 60); do
+  curl -sf "$ISSUER_BASE/alice/.well-known/openid-configuration" >/dev/null && break
+  sleep 1
+done
+curl -sf "$ISSUER_BASE/alice/.well-known/openid-configuration" >/dev/null || {
+  echo "mock provider did not start" >&2
+  docker logs "$MOCK_CONTAINER" >&2
+  exit 3
+}
+
+echo "Waiting for Jellyfin…"
+for _ in $(seq 1 180); do
+  curl -sf "$JF/System/Info/Public" >/dev/null && break
+  sleep 1
+done
+if ! curl -sf "$JF/System/Info/Public" >/dev/null; then
+  echo "Jellyfin did not start" >&2
+  docker logs "$JF_CONTAINER" >&2
+  exit 3
+fi
+
+# ------------------------------------------------------------ initial setup
+
+# Jellyfin 12.2 seeds a "root" user; waiting for /System/Info/Public is not
+# enough because the user manager initialises later. Poll FirstUser, then do
+# the wizard, and check every response.
+for _ in $(seq 1 120); do
+  curl -sf "$JF/Startup/FirstUser" >/dev/null && break
+  sleep 1
+done
+if ! curl -sf "$JF/Startup/FirstUser" >/dev/null; then
+  echo "Jellyfin user manager never became ready" >&2
+  docker logs --tail 40 "$JF_CONTAINER" >&2
+  exit 3
+fi
+
+SETUP_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/Startup/User" \
+  -H 'Content-Type: application/json' \
+  -d "{\"Name\":\"$ADMIN_USER\",\"Password\":\"$ADMIN_PASS\"}")
+if [ "$SETUP_CODE" != "204" ]; then
+  echo "POST /Startup/User failed with $SETUP_CODE" >&2
+  exit 3
+fi
+
+SETUP_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/Startup/Complete")
+if [ "$SETUP_CODE" != "204" ]; then
+  echo "POST /Startup/Complete failed with $SETUP_CODE" >&2
+  exit 3
+fi
+
+AUTH=$(curl -s -X POST "$JF/Users/AuthenticateByName" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: MediaBrowser Client="e2e", Device="e2e", DeviceId="e2e-admin", Version="1.0"' \
+  -d "{\"Username\":\"$ADMIN_USER\",\"Pw\":\"$ADMIN_PASS\"}")
+ADMIN_TOKEN=$(printf '%s' "$AUTH" | jq -r '.AccessToken // empty')
+if [ -z "$ADMIN_TOKEN" ]; then
+  echo "could not authenticate the test admin: $AUTH" >&2
+  exit 3
+fi
+
+ADMIN_AUTH=(-H "Authorization: MediaBrowser Token=\"$ADMIN_TOKEN\"" -H 'Content-Type: application/json')
+
+mkuser() {
+  curl -s -X POST "$JF/Users/New" "${ADMIN_AUTH[@]}" -d "{\"Name\":\"$1\"}" | jq -r '.Id // empty'
+}
+
+ALICE_ID=$(mkuser alice)
+BOB_ID=$(mkuser bob)
+CAROL_ID=$(mkuser carol)
+DAVE_ID=$(mkuser dave)
+ERIN_ID=$(mkuser erin)
+
+if [ -z "$ALICE_ID" ] || [ -z "$DAVE_ID" ]; then
+  echo "could not create test users" >&2
+  exit 3
+fi
+
+# Disable dave.
+DAVE_POLICY=$(curl -s "$JF/Users/$DAVE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsDisabled = true')
+curl -s -X POST "$JF/Users/$DAVE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$DAVE_POLICY" >/dev/null
+
+is_admin() { # userId
+  curl -s "$JF/Users/$1" "${ADMIN_AUTH[@]}" | jq -r '.Policy.IsAdministrator'
+}
+
+configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate
+  local body
+  body=$(jq -n \
+    --arg issuer "$1" \
+    --arg clientId "$CLIENT_ID" \
+    --argjson allowed "$2" \
+    --argjson admins "$3" \
+    --argjson create "$4" \
+    '{issuer: $issuer, clientId: $clientId, clientSecret: "", scopes: "openid profile email groups",
+      usernameClaim: "preferred_username", groupsClaim: "groups", allowedGroups: $allowed,
+      adminGroups: $admins, buttonText: "Sign in with the test provider",
+      allowCreatingNewUsers: $create, publicBaseUrl: ""}')
+  curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$body" | jq -e '.saved == true' >/dev/null
+}
+
+sign_in() { # issuerId prefix
+  local issuer=$1 prefix=$2
+  curl -s -c "$prefix.jar" -b "$prefix.jar" -L -o "$prefix.callback.html" \
+    "$JF/sso/start?returnUrl=%2Fsso%2Flink"
+  local handle
+  handle=$(sed -n 's/.*const handle = "\([^"]*\)".*/\1/p' "$prefix.callback.html" | head -1)
+  curl -s -b "$prefix.jar" -c "$prefix.jar" -o "$prefix.complete.json" -w '%{http_code}' \
+    -X POST "$JF/sso/complete" -H 'Content-Type: application/json' \
+    -d "{\"handle\":\"$handle\",\"deviceId\":\"e2e-$issuer\",\"deviceName\":\"E2E Browser\",\"appName\":\"Jellyfin Web\",\"appVersion\":\"e2e\"}" \
+    > "$prefix.code"
+}
+
+me_name() { # token
+  curl -s "$JF/Users/Me" -H "Authorization: MediaBrowser Token=\"$1\"" | jq -r '.Name // empty'
+}
+
+# ------------------------------------------------------------- plugin loaded
+
+PLUGINS=$(curl -s "$JF/Plugins" "${ADMIN_AUTH[@]}")
+expect_eq "plugin listed and active" "true" "$(printf '%s' "$PLUGINS" | jq -r '[.[] | select(.Name == "OIDC" and .Status == "Active")] | length > 0')"
+
+CONFIG_PAGE=$(curl -s "$JF/web/configurationpage?name=OIDC")
+expect_contains "config page served" "$CONFIG_PAGE" 'data-controller="__plugin/OIDC.js"'
+CONFIG_JS=$(curl -s "$JF/web/configurationpage?name=OIDC.js")
+expect_contains "config page module served" "$CONFIG_JS" "export default"
+
+# ------------------------------------------------------------ start redirect
+
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
+START_HEADERS=$(curl -s -D - -o /dev/null -c "$WORKDIR/http/start.jar" "$JF/sso/start?returnUrl=%2Fsso%2Flink")
+LOCATION=$(printf '%s' "$START_HEADERS" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
+expect_contains "authorize redirect has PKCE S256" "$LOCATION" "code_challenge_method=S256"
+expect_contains "authorize redirect has state" "$LOCATION" "state="
+expect_contains "authorize redirect has nonce" "$LOCATION" "nonce="
+expect_not_contains "authorize redirect has no token" "$LOCATION" "AccessToken"
+
+# --------------------------------------------------------------- allowed login
+
+sign_in alice "$WORKDIR/http/alice"
+expect_eq "allowed login returns 200" "200" "$(cat "$WORKDIR/http/alice.code")"
+ALICE_TOKEN=$(jq -r '.accessToken // empty' "$WORKDIR/http/alice.complete.json")
+expect_eq "allowed login identifies alice" "alice" "$(me_name "$ALICE_TOKEN")"
+expect_eq "allowed non-admin stays non-admin" "false" "$(is_admin "$ALICE_ID")"
+
+configure "$ISSUER_BASE/alice-upper" '["media-users"]' '["admins"]' false
+sign_in alice-upper "$WORKDIR/http/alice-upper"
+expect_eq "username match is case-insensitive" "200" "$(cat "$WORKDIR/http/alice-upper.code")"
+expect_eq "case-insensitive login names alice" "alice" "$(me_name "$(jq -r '.accessToken' "$WORKDIR/http/alice-upper.complete.json")")"
+
+# --------------------------------------------------------------- refusals
+
+configure "$ISSUER_BASE/bob" '["media-users"]' '["admins"]' false
+sign_in bob "$WORKDIR/http/bob"
+expect_eq "wrong group refused" "403" "$(cat "$WORKDIR/http/bob.code")"
+expect_contains "wrong group message" "$(cat "$WORKDIR/http/bob.complete.json")" "not allowed here"
+
+configure "$ISSUER_BASE/ghost" '["media-users"]' '["admins"]' false
+sign_in ghost "$WORKDIR/http/ghost"
+expect_eq "unknown user refused" "403" "$(cat "$WORKDIR/http/ghost.code")"
+expect_contains "unknown user message" "$(cat "$WORKDIR/http/ghost.complete.json")" "no Jellyfin account"
+
+configure "$ISSUER_BASE/dave" '["media-users"]' '["admins"]' false
+sign_in dave "$WORKDIR/http/dave"
+expect_eq "disabled user refused" "403" "$(cat "$WORKDIR/http/dave.code")"
+expect_contains "disabled user message" "$(cat "$WORKDIR/http/dave.complete.json")" "disabled"
+
+configure "$ISSUER_BASE/erin" '["media-users"]' '["admins"]' false
+sign_in erin "$WORKDIR/http/erin"
+expect_eq "unverified e-mail refused" "403" "$(cat "$WORKDIR/http/erin.code")"
+expect_contains "unverified e-mail message" "$(cat "$WORKDIR/http/erin.complete.json")" "not verified"
+
+configure "$ISSUER_BASE/missing-name" '["media-users"]' '["admins"]' false
+sign_in missing-name "$WORKDIR/http/no-name"
+expect_eq "missing username refused" "403" "$(cat "$WORKDIR/http/no-name.code")"
+expect_contains "missing username message" "$(cat "$WORKDIR/http/no-name.complete.json")" "did not send a username"
+
+# ------------------------------------------------------------- admin grant
+
+configure "$ISSUER_BASE/carol" '["media-users"]' '["admins"]' false
+sign_in carol "$WORKDIR/http/carol"
+expect_eq "admin group login returns 200" "200" "$(cat "$WORKDIR/http/carol.code")"
+expect_eq "admin group grants administrator" "true" "$(is_admin "$CAROL_ID")"
+
+# Alice (not in an admin group) is not promoted by her next sign-in.
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
+sign_in alice "$WORKDIR/http/alice2"
+expect_eq "non-admin login succeeds again" "200" "$(cat "$WORKDIR/http/alice2.code")"
+expect_eq "non-admin is still not admin" "false" "$(is_admin "$ALICE_ID")"
+
+# An existing admin is never demoted by a normal sign-in.
+POLICY=$(curl -s "$JF/Users/$ALICE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsAdministrator = true')
+curl -s -X POST "$JF/Users/$ALICE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$POLICY" >/dev/null
+sign_in alice "$WORKDIR/http/alice3"
+expect_eq "existing admin is not demoted" "true" "$(is_admin "$ALICE_ID")"
+POLICY=$(curl -s "$JF/Users/$ALICE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsAdministrator = false')
+curl -s -X POST "$JF/Users/$ALICE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$POLICY" >/dev/null
+
+# --------------------------------------------------------- create user + empty
+
+configure "$ISSUER_BASE/newbie" '["media-users"]' '["admins"]' true
+sign_in newbie "$WORKDIR/http/newbie"
+expect_eq "create-on login returns 200" "200" "$(cat "$WORKDIR/http/newbie.code")"
+NEWBIE_ID=$(curl -s "$JF/Users" "${ADMIN_AUTH[@]}" | jq -r '.[] | select(.Name == "newbie") | .Id')
+if [ -n "$NEWBIE_ID" ]; then record "unknown user was created" ok; else record "unknown user was created" fail; fi
+expect_eq "created user can use the token" "newbie" "$(me_name "$(jq -r '.accessToken' "$WORKDIR/http/newbie.complete.json")")"
+
+configure "$ISSUER_BASE/alice" '[]' '["admins"]' false
+sign_in alice "$WORKDIR/http/alice-none"
+expect_eq "empty allowed groups refuses everyone" "403" "$(cat "$WORKDIR/http/alice-none.code")"
+expect_contains "empty allowed groups message" "$(cat "$WORKDIR/http/alice-none.complete.json")" "not open to anyone"
+
+# ------------------------------------------------------------ Quick Connect
+
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
+
+QC=$(curl -s -X POST "$JF/QuickConnect/Initiate" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: MediaBrowser Client="E2E TV", Device="Living Room TV", DeviceId="e2e-tv", Version="1.0"')
+QC_CODE=$(printf '%s' "$QC" | jq -r '.Code // empty')
+QC_SECRET=$(printf '%s' "$QC" | jq -r '.Secret // empty')
+if [ -n "$QC_CODE" ] && [ -n "$QC_SECRET" ]; then record "TV started Quick Connect" ok; else record "TV started Quick Connect" fail; fi
+
+sign_in alice "$WORKDIR/http/link"
+LINK_JAR="$WORKDIR/http/link.jar"
+LINK_PAGE=$(curl -s -b "$LINK_JAR" "$JF/sso/link")
+expect_contains "link page asks for a code" "$LINK_PAGE" 'id="code"'
+expect_contains "link page shows the signed-in user" "$LINK_PAGE" "alice"
+LINK_CSRF=$(printf '%s' "$LINK_PAGE" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)
+
+LOOKUP=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link/lookup" -H 'Content-Type: application/json' -d "{\"code\":\"$QC_CODE\"}")
+expect_eq "link page finds the waiting TV" "true" "$(printf '%s' "$LOOKUP" | jq -r '.found')"
+expect_contains "link page names the TV" "$(printf '%s' "$LOOKUP" | jq -r '.device')" "Living Room TV"
+
+BAD_CSRF=$(curl -s -b "$LINK_JAR" -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" \
+  --data-urlencode "code=$QC_CODE" --data-urlencode "csrf=wrong")
+expect_eq "link rejects a bad CSRF token" "400" "$BAD_CSRF"
+
+LINK_RESULT=$(curl -s -b "$LINK_JAR" -o "$WORKDIR/http/link-result.html" -w '%{http_code}' -X POST "$JF/sso/link" \
+  --data-urlencode "code=$QC_CODE" --data-urlencode "csrf=$LINK_CSRF")
+expect_eq "TV link succeeds" "200" "$LINK_RESULT"
+expect_contains "TV link result page" "$(cat "$WORKDIR/http/link-result.html")" "now signed in as alice"
+
+QC_STATE=$(curl -s "$JF/QuickConnect/Connect?secret=$QC_SECRET")
+expect_eq "TV sees the request as authenticated" "true" "$(printf '%s' "$QC_STATE" | jq -r '.Authenticated')"
+
+QC_AUTH=$(curl -s -X POST "$JF/Users/AuthenticateWithQuickConnect" -H 'Content-Type: application/json' -d "{\"Secret\":\"$QC_SECRET\"}")
+expect_eq "TV gets the linked user" "alice" "$(printf '%s' "$QC_AUTH" | jq -r '.User.Name // empty')"
+
+# Link page without a session.
+NO_SESSION=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" --data-urlencode "code=123456" --data-urlencode "csrf=x")
+expect_eq "link without sign-in is refused" "401" "$NO_SESSION"
+
+# Rate limiting: many bad codes with a valid session eventually get a 429.
+RATE_LIMITED=0
+for i in $(seq 1 12); do
+  STATUS=$(curl -s -b "$LINK_JAR" -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" \
+    --data-urlencode "code=9000$(printf '%02d' "$i")" --data-urlencode "csrf=$LINK_CSRF")
+  if [ "$STATUS" = "429" ]; then RATE_LIMITED=1; break; fi
+done
+expect_eq "link attempts are rate limited" "1" "$RATE_LIMITED"
+
+# --------------------------------------------------------------- admin views
+
+TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\"$ISSUER_BASE/alice\"}")
+expect_eq "test connection works" "true" "$(printf '%s' "$TEST" | jq -r '.ok')"
+expect_contains "test connection finds the authorize endpoint" "$(printf '%s' "$TEST" | jq -r '.authorizationEndpoint')" "/authorize"
+
+AUDIT=$(curl -s "$JF/sso/admin/audit" "${ADMIN_AUTH[@]}")
+expect_eq "audit has entries" "true" "$(printf '%s' "$AUDIT" | jq -r '(.entries | length) > 0')"
+expect_eq "audit records a sign-in" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "sign-in")] | length > 0')"
+expect_eq "audit records a refusal" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "refused")] | length > 0')"
+expect_eq "audit records a TV link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "tv-link")] | length > 0')"
+
+# ---------------------------------------------------------------- summary
+
+echo
+echo "Results: $PASS passed, $FAIL failed"
+printf '%s\n' "${RESULTS[@]}" | sort > "$WORKDIR/results.txt"
+
+if [ "$FAIL" -ne 0 ]; then
+  echo "--- recent Jellyfin log ---"
+  docker logs --tail 60 "$JF_CONTAINER" 2>&1
+  exit 1
+fi
+
+exit 0

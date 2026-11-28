@@ -1,0 +1,23 @@
+name: "OIDC Authentication"
+guid: "5b0f2c6e-8a41-4d3b-9d7a-2f1c9e4b7a10"
+version: "1.0.0.0"
+targetAbi: "12.2.0.0"
+framework: "net10.0"
+owner: "Cameron356"
+overview: "Sign in with any OpenID Connect provider, with optional Quick Connect linking for TVs."
+description: |
+  Adds a "Sign in with single sign-on" flow backed by any OpenID Connect provider. Users are matched by
+  username, group membership controls who may sign in, and an admin group can grant the administrator flag
+  (never remove it). Includes a mobile-friendly page for linking a TV through Jellyfin's Quick Connect.
+category: "Authentication"
+artifacts:
+  - "Jellyfin.Plugin.Oidc.dll"
+  - "Duende.IdentityModel.dll"
+  - "Duende.IdentityModel.OidcClient.dll"
+  - "Microsoft.IdentityModel.Abstractions.dll"
+  - "Microsoft.IdentityModel.JsonWebTokens.dll"
+  - "Microsoft.IdentityModel.Logging.dll"
+  - "Microsoft.IdentityModel.Tokens.dll"
+  - "Microsoft.Bcl.Cryptography.dll"
+changelog: |
+  1.0.0.0: Initial release for Jellyfin 12.2
