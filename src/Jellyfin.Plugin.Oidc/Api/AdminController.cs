@@ -427,8 +427,16 @@ public class AdminController : ControllerBase
         var rows = _pending.All().Select(entry =>
         {
             User? suggested = entry.SuggestedUserId is Guid id ? _users.GetUserById(id) : null;
-            var suggestedLinked = entry.SuggestedUserId is Guid linkedId
-                && _links.FindForUser(entry.Issuer, linkedId) is not null;
+            AccountLink? suggestedLink = entry.SuggestedUserId is Guid linkedId
+                ? _links.FindForUser(entry.Issuer, linkedId)
+                : null;
+            var suggestedLinked = suggestedLink is not null;
+            // The subject is the only identifier a rename attack cannot forge.
+            // The page compares it with the link the suggested account already
+            // has, so the administrator sees when approval would bind this
+            // request to an account that belongs to somebody else.
+            var suggestedLinkedToOtherSubject = suggestedLink is not null
+                && !string.Equals(suggestedLink.Subject, entry.Subject, StringComparison.Ordinal);
             return new
             {
                 id = entry.Id,
@@ -445,6 +453,8 @@ public class AdminController : ControllerBase
                 suggestedUserIsAdministrator = suggested?.HasPermission(PermissionKind.IsAdministrator) ?? false,
                 suggestedUserIsDisabled = suggested?.HasPermission(PermissionKind.IsDisabled) ?? false,
                 suggestedUserIsLinked = suggestedLinked,
+                suggestedUserLinkedSubject = suggestedLink?.Subject,
+                suggestedUserIsLinkedToOtherSubject = suggestedLinkedToOtherSubject,
             };
         }).ToArray();
 

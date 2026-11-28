@@ -597,6 +597,8 @@ PENDING_ID=$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "g
 expect_eq "pending request is listed" "gina" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].username // empty')"
 expect_eq "pending request carries the e-mail" "gina@example.com" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].email // empty')"
 expect_eq "pending request suggests the username match" "$GINA_ID" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].suggestedUserId // empty')"
+expect_eq "a first pending request is not linked yet" "false" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].suggestedUserIsLinked // false')"
+expect_eq "a first pending request has no conflicting link" "false" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].suggestedUserIsLinkedToOtherSubject // false')"
 if [ -n "$PENDING_ID" ]; then record "pending request has an id" ok; else record "pending request has an id" fail; fi
 
 USERS_JSON=$(curl -s "$JF/sso/admin/users" "${ADMIN_AUTH[@]}")
@@ -636,6 +638,34 @@ BAD_APPROVE=$(approve_pending "$OTHER_PENDING_ID" "$GINA_ID")
 expect_eq "approving onto a linked account is refused" "409" "$BAD_APPROVE"
 expect_eq "the refusal says already linked" "already-linked" "$(jq -r '.reason // empty' "$WORKDIR/http/approve.json")"
 expect_eq "the existing binding did not move" "gina-sub" "$(links_json | jq -r '[.links[] | select(.userId == "'"$GINA_ID"'")][0].subject // empty')"
+
+# If the suggested account is linked while the request is waiting, the row
+# must show that conflict: the request's immutable subject differs from the
+# subject the suggested account now has.
+HENRY_BLOCKER_BODY=$(jq -n --arg subject "henry-blocker-sub" --arg userId "$HENRY_ID" \
+  '{subject: $subject, userId: $userId}')
+HENRY_BLOCKER_CODE=$(curl -s -o "$WORKDIR/http/henry-blocker.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/link" "${ADMIN_AUTH[@]}" -d "$HENRY_BLOCKER_BODY")
+expect_eq "henry can be linked while the request waits" "200" "$HENRY_BLOCKER_CODE"
+WAITING=$(pending_json)
+expect_eq "waiting row carries its immutable subject" "other-sub" \
+  "$(printf '%s' "$WAITING" | jq -r '[.pending[] | select(.subject == "other-sub")][0].subject // empty')"
+expect_eq "waiting row suggests henry" "$HENRY_ID" \
+  "$(printf '%s' "$WAITING" | jq -r '[.pending[] | select(.subject == "other-sub")][0].suggestedUserId // empty')"
+expect_eq "waiting row shows the suggested account as linked" "true" \
+  "$(printf '%s' "$WAITING" | jq -r '[.pending[] | select(.subject == "other-sub")][0].suggestedUserIsLinked // false')"
+expect_eq "waiting row shows the suggested account's subject" "henry-blocker-sub" \
+  "$(printf '%s' "$WAITING" | jq -r '[.pending[] | select(.subject == "other-sub")][0].suggestedUserLinkedSubject // empty')"
+expect_eq "waiting row flags a different subject" "true" \
+  "$(printf '%s' "$WAITING" | jq -r '[.pending[] | select(.subject == "other-sub")][0].suggestedUserIsLinkedToOtherSubject // false')"
+LINKED_APPROVE=$(approve_pending "$OTHER_PENDING_ID" "$HENRY_ID")
+expect_eq "approving onto the newly linked account is refused" "409" "$LINKED_APPROVE"
+expect_eq "the refusal is the already-linked conflict" "already-linked" "$(jq -r '.reason // empty' "$WORKDIR/http/approve.json")"
+expect_eq "the blocker binding did not move" "henry-blocker-sub" "$(links_json | jq -r '[.links[] | select(.userId == "'"$HENRY_ID"'")][0].subject // empty')"
+UNLINK_BLOCKER_BODY=$(jq -n --arg issuer "$ISSUER_BASE/approval" --arg subject "henry-blocker-sub" '{issuer: $issuer, subject: $subject}')
+UNLINK_BLOCKER_CODE=$(curl -s -o /dev/null -w '%{http_code}' \
+  -X POST "$JF/sso/admin/unlink" "${ADMIN_AUTH[@]}" -d "$UNLINK_BLOCKER_BODY")
+expect_eq "the blocker link was removed" "200" "$UNLINK_BLOCKER_CODE"
 reject_pending "$OTHER_PENDING_ID" >/dev/null
 
 # An administrator can pre-link an account directly, then the person's first

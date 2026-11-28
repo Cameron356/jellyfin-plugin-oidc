@@ -231,7 +231,7 @@ export default function (view) {
     if (!entries.length) {
       const row = document.createElement("tr");
       const cell = document.createElement("td");
-      cell.colSpan = 5;
+      cell.colSpan = 6;
       cell.textContent = "No requests are waiting.";
       row.appendChild(cell);
       body.appendChild(row);
@@ -260,7 +260,23 @@ export default function (view) {
         warning.textContent = "The name matches an administrator account.";
         account.appendChild(warning);
       }
+      if (entry.suggestedUserIsLinkedToOtherSubject) {
+        const warning = document.createElement("div");
+        warning.className = "fieldDescription";
+        warning.style.color = "#ff8b8b";
+        warning.textContent =
+          "The matching account is already linked to a different subject: "
+          + (entry.suggestedUserLinkedSubject || "(unknown)")
+          + ". Approving it for that account will be refused.";
+        account.appendChild(warning);
+      }
       row.appendChild(account);
+
+      const subject = document.createElement("td");
+      subject.style.fontFamily = "monospace";
+      subject.style.wordBreak = "break-all";
+      subject.textContent = entry.subject || "(no subject)";
+      row.appendChild(subject);
 
       const groups = document.createElement("td");
       groups.textContent = (entry.groups || []).join(", ");
@@ -310,6 +326,34 @@ export default function (view) {
       reject.style.marginLeft = ".5em";
 
       approve.addEventListener("click", async () => {
+        const chosen = select.value === "__create__"
+          ? null
+          : users.find((user) => String(user.id) === String(select.value));
+        const target = select.value === "__create__"
+          ? 'new user "' + (entry.username || "(no username)") + '"'
+          : chosen ? chosen.username : "the selected account";
+        const lines = [
+          "Approve this sign-in?",
+          "",
+          "Provider account: " + (entry.username || "(no username)")
+            + (entry.email ? " <" + entry.email + ">" : ""),
+          "Subject: " + (entry.subject || "(no subject)"),
+          "Jellyfin user: " + target,
+          "",
+          "The subject is the immutable provider identifier. Check that it belongs to this person before approving.",
+        ];
+        if (entry.suggestedUserIsLinkedToOtherSubject
+          && entry.suggestedUserId
+          && String(entry.suggestedUserId) === String(select.value)) {
+          lines.push("");
+          lines.push(
+            "Warning: this Jellyfin account is already linked to a different subject ("
+            + (entry.suggestedUserLinkedSubject || "(unknown)")
+            + "). The server will refuse the approval."
+          );
+        }
+        if (!window.confirm(lines.join("\n"))) return;
+
         approve.disabled = true;
         reject.disabled = true;
         const body = select.value === "__create__"

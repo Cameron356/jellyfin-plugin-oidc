@@ -25,6 +25,12 @@ public static class ReturnUrl
     /// <summary>
     /// Accepts only an absolute, local path and falls back otherwise.
     /// </summary>
+    /// <remarks>
+    /// Percent-encoded slashes and backslashes are rejected anywhere in the
+    /// value: some consumer that decodes before resolving could otherwise turn
+    /// <c>/%2f%2fevil.example</c> into a scheme-relative URL. Today's browsers
+    /// do not, but the guard must not depend on that.
+    /// </remarks>
     /// <param name="returnUrl">The requested path.</param>
     /// <returns>A safe local path.</returns>
     public static string Normalize(string? returnUrl)
@@ -39,6 +45,8 @@ public static class ReturnUrl
             || value[0] != '/'
             || value.StartsWith("//", StringComparison.Ordinal)
             || value.Contains('\\')
+            || value.Contains("%2f", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("%5c", StringComparison.OrdinalIgnoreCase)
             || value.IndexOfAny(RejectedCharacters) >= 0
             || value.Any(char.IsControl))
         {

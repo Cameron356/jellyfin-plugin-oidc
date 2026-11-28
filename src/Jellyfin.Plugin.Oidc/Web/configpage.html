@@ -153,7 +153,8 @@
           <p class="fieldDescription">
             In admin-approval mode a first sign-in is not linked until you choose the account here. Choose the
             Jellyfin user (the username match is pre-selected when there is one) and approve, or reject the request.
-            Nothing in this list has been signed in.
+            Nothing in this list has been signed in. Check the subject against the person's real provider account:
+            usernames and e-mail addresses can be changed, the subject cannot.
           </p>
           <div id="pending-error" class="notice bad" hidden></div>
           <button is="emby-button" id="refresh-pending" type="button" class="raised button-alt">
@@ -164,6 +165,7 @@
               <tr>
                 <th>Time</th>
                 <th>Provider account</th>
+                <th>Subject</th>
                 <th>Groups</th>
                 <th>Jellyfin user</th>
                 <th></th>

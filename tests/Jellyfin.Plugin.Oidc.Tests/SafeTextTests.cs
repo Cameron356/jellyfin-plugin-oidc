@@ -74,6 +74,12 @@ public class ReturnUrlTests
     [InlineData("/x>y")]
     [InlineData("/x\ny")]
     [InlineData("javascript:alert(1)")]
+    [InlineData("/%2f%2fevil.example")]
+    [InlineData("/%2F%2Fevil.example")]
+    [InlineData("/%5c%5cevil.example")]
+    [InlineData("/%5C%5Cevil.example")]
+    [InlineData("/web%2findex.html")]
+    [InlineData("/web%5Cindex.html")]
     public void Rejects_anything_that_is_not_a_plain_local_path(string url)
     {
         Assert.Equal(ReturnUrl.Fallback, ReturnUrl.Normalize(url));

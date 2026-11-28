@@ -52,6 +52,48 @@ const problems = [];
   console.log('pending rows:', pendingRows, '|', pendingText.replace(/\n/g, ' '));
   if (!pendingRows) problems.push('the pending table did not render');
 
+  const pendingColumns = await page.evaluate(() => {
+    const table = document.querySelector('#pending-body').closest('table');
+    return Array.from(table.querySelectorAll('thead th')).map((th) => th.textContent.trim());
+  });
+  console.log('pending columns:', pendingColumns.join(' | '));
+  if (!pendingColumns.includes('Subject')) problems.push('the pending table has no Subject column');
+
+  if (pendingText.includes('No requests are waiting')) {
+    problems.push('no pending request was available to check the subject and confirmation');
+  } else {
+    const firstPendingSubject = (
+      await page.locator('#pending-body tr').first().locator('td').nth(2).innerText()
+    ).trim();
+    console.log('first pending subject:', firstPendingSubject);
+    if (!firstPendingSubject) problems.push('the pending table does not show the subject');
+
+    // Approving must ask for confirmation and repeat the subject. Dismissing the
+    // dialog leaves the request in place and the buttons usable.
+    let dialogText = '';
+    const dialogPromise = new Promise((resolve) => {
+      page.once('dialog', async (dialog) => {
+        const message = dialog.message();
+        await dialog.dismiss();
+        resolve(message);
+      });
+    });
+    await page.locator('#pending-body tr').first().getByRole('button', { name: 'Approve' }).click();
+    dialogText = await Promise.race([
+      dialogPromise,
+      new Promise((resolve) => setTimeout(() => resolve(''), 5000)),
+    ]);
+    console.log('approve confirmation:', dialogText.split('\n').join(' | '));
+    if (!dialogText.includes('Subject: ' + firstPendingSubject)) {
+      problems.push('the approve confirmation did not repeat the subject');
+    }
+    const pendingRowsAfter = await page.locator('#pending-body tr').count();
+    if (pendingRowsAfter !== pendingRows) problems.push('dismissing the confirmation changed the pending list');
+    if (await page.locator('#pending-body tr').first().getByRole('button', { name: 'Approve' }).isDisabled()) {
+      problems.push('dismissing the confirmation left the buttons disabled');
+    }
+  }
+
   const hasAddLink = await page.locator('#link-subject').isVisible();
   if (!hasAddLink) problems.push('the add-link form is missing');
 

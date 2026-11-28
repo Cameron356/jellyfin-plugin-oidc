@@ -97,6 +97,13 @@ person then signs in again and is in. Nothing is linked without that click, so a
 attacker who renames their provider account to another person's name only creates
 a request that the administrator can see and refuse.
 
+The pending table shows the **subject** next to the username and e-mail: usernames
+and e-mail addresses can be changed at the provider, the subject cannot, so it is
+the value to compare against the person's real account. Clicking *Approve* asks for
+confirmation and repeats the provider account, the subject and the chosen Jellyfin
+user. If the pre-selected username match is already bound to a different subject,
+the row and the confirmation carry a warning (and the server refuses the approval).
+
 **Trust the username claim (unsafe).** The older behaviour: the username claim
 is matched case-insensitively against Jellyfin users and the binding is created
 automatically. A first-time identity that matches an existing administrator is
