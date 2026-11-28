@@ -93,6 +93,10 @@ expect_not_contains() { # name haystack needle
 }
 
 # ---------------------------------------------------------------- mock config
+#
+# Every issuer returns fixed claims. The "rename" issuer selects its claims by
+# client_id, which lets one issuer serve several distinct subjects (that is
+# what a rename attack looks like: same provider, different stable subject).
 
 MOCK_CONFIG='{
   "interactiveLogin": false,
@@ -105,6 +109,16 @@ MOCK_CONFIG='{
     {"issuerId": "erin", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "erin-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "erin", "email_verified": false, "groups": ["media-users"]}}]},
     {"issuerId": "carol", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "carol-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "carol", "email_verified": true, "groups": ["media-users", "admins"]}}]},
     {"issuerId": "newbie", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "newbie-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "newbie", "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "newboss", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "newboss-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "newboss", "email_verified": true, "groups": ["media-users", "admins"]}}]},
+    {"issuerId": "no-email", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "no-email-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "alice", "groups": ["media-users"]}}]},
+    {"issuerId": "rename", "requestMappings": [
+      {"requestParam": "client_id", "match": "rename-victim", "claims": {"sub": "victim-sub", "aud": ["rename-victim"], "preferred_username": "alice", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "rename-self", "claims": {"sub": "victim-sub", "aud": ["rename-self"], "preferred_username": "bob", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "rename-thief", "claims": {"sub": "thief-sub", "aud": ["rename-thief"], "preferred_username": "alice", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "rename-boss", "claims": {"sub": "boss-sub", "aud": ["rename-boss"], "preferred_username": "boss", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "rename-frank", "claims": {"sub": "frank-sub", "aud": ["rename-frank"], "preferred_username": "frank", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "code", "match": "*", "claims": {"sub": "fallback-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "nobody", "email_verified": true, "groups": ["media-users"]}}
+    ]},
     {"issuerId": "missing-name", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "nameless-sub", "aud": ["jellyfin-oidc-e2e"], "email_verified": true, "groups": ["media-users"]}}]}
   ]
 }'
@@ -133,11 +147,15 @@ docker run -d --name "$MOCK_CONTAINER" --network "$NET" --ip "$MOCK_IP" \
   -e JSON_CONFIG="$(cat "$WORKDIR/mock-config.json")" \
   ghcr.io/navikt/mock-oauth2-server:6.1.1 >/dev/null || exit 3
 
-docker run -d --name "$JF_CONTAINER" --network "$NET" \
-  -p "127.0.0.1:$JF_PORT:8096" \
-  -v "$WORKDIR/jf/config:/config" \
-  -v "$WORKDIR/jf/cache:/cache" \
-  jellyfin/jellyfin:12.2 >/dev/null || exit 3
+start_jellyfin() {
+  docker run -d --name "$JF_CONTAINER" --network "$NET" \
+    -p "127.0.0.1:$JF_PORT:8096" \
+    -v "$WORKDIR/jf/config:/config" \
+    -v "$WORKDIR/jf/cache:/cache" \
+    jellyfin/jellyfin:12.2 >/dev/null
+}
+
+start_jellyfin || exit 3
 
 echo "Waiting for the mock provider…"
 for _ in $(seq 1 60); do
@@ -151,13 +169,33 @@ curl -sf "$ISSUER_BASE/alice/.well-known/openid-configuration" >/dev/null || {
 }
 
 echo "Waiting for Jellyfin…"
-for _ in $(seq 1 180); do
-  curl -sf "$JF/System/Info/Public" >/dev/null && break
-  sleep 1
+# Docker occasionally leaves the host-side port mapping dead after a previous
+# container was removed; the app is fine inside the container but the host URL
+# never answers. One clean recreate is enough when that happens.
+READY=0
+for attempt in 1 2; do
+  for _ in $(seq 1 120); do
+    if curl -sf "$JF/System/Info/Public" >/dev/null; then
+      READY=1
+      break
+    fi
+    STATUS=$(docker inspect -f '{{.State.Status}}' "$JF_CONTAINER" 2>/dev/null || echo missing)
+    if [ "$STATUS" != "running" ]; then
+      echo "Jellyfin container is '$STATUS'" >&2
+      break
+    fi
+    sleep 1
+  done
+  [ "$READY" = "1" ] && break
+  if [ "$attempt" = "1" ]; then
+    echo "Jellyfin did not answer; recreating the container once" >&2
+    docker rm -f "$JF_CONTAINER" >/dev/null 2>&1
+    start_jellyfin || exit 3
+  fi
 done
-if ! curl -sf "$JF/System/Info/Public" >/dev/null; then
+if [ "$READY" != "1" ]; then
   echo "Jellyfin did not start" >&2
-  docker logs "$JF_CONTAINER" >&2
+  docker logs --tail 60 "$JF_CONTAINER" >&2
   exit 3
 fi
 
@@ -211,32 +249,48 @@ BOB_ID=$(mkuser bob)
 CAROL_ID=$(mkuser carol)
 DAVE_ID=$(mkuser dave)
 ERIN_ID=$(mkuser erin)
+FRANK_ID=$(mkuser frank)
+BOSS_ID=$(mkuser boss)
 
-if [ -z "$ALICE_ID" ] || [ -z "$DAVE_ID" ]; then
+if [ -z "$ALICE_ID" ] || [ -z "$DAVE_ID" ] || [ -z "$BOSS_ID" ]; then
   echo "could not create test users" >&2
   exit 3
 fi
 
-# Disable dave.
+set_admin() { # userId true|false
+  local policy
+  policy=$(curl -s "$JF/Users/$1" "${ADMIN_AUTH[@]}" | jq --argjson admin "$2" '.Policy | .IsAdministrator = $admin')
+  curl -s -X POST "$JF/Users/$1/Policy" "${ADMIN_AUTH[@]}" -d "$policy" >/dev/null
+}
+
+# Disable dave, make boss an administrator.
 DAVE_POLICY=$(curl -s "$JF/Users/$DAVE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsDisabled = true')
 curl -s -X POST "$JF/Users/$DAVE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$DAVE_POLICY" >/dev/null
+set_admin "$BOSS_ID" true
 
 is_admin() { # userId
   curl -s "$JF/Users/$1" "${ADMIN_AUTH[@]}" | jq -r '.Policy.IsAdministrator'
 }
 
-configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate
+configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] [requireVerified] [insecureCookies]
+  local issuer=$1 allowed=$2 admins=$3 create=$4
+  local clientId=${5:-$CLIENT_ID}
+  local verified=${6:-true}
+  local insecure=${7:-true}
   local body
   body=$(jq -n \
-    --arg issuer "$1" \
-    --arg clientId "$CLIENT_ID" \
-    --argjson allowed "$2" \
-    --argjson admins "$3" \
-    --argjson create "$4" \
+    --arg issuer "$issuer" \
+    --arg clientId "$clientId" \
+    --argjson allowed "$allowed" \
+    --argjson admins "$admins" \
+    --argjson create "$create" \
+    --argjson verified "$verified" \
+    --argjson insecure "$insecure" \
     '{issuer: $issuer, clientId: $clientId, clientSecret: "", scopes: "openid profile email groups",
       usernameClaim: "preferred_username", groupsClaim: "groups", allowedGroups: $allowed,
       adminGroups: $admins, buttonText: "Sign in with the test provider",
-      allowCreatingNewUsers: $create, publicBaseUrl: ""}')
+      allowCreatingNewUsers: $create, requireVerifiedEmail: $verified,
+      allowInsecureCookies: $insecure, publicBaseUrl: ""}')
   curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$body" | jq -e '.saved == true' >/dev/null
 }
 
@@ -256,6 +310,12 @@ me_name() { # token
   curl -s "$JF/Users/Me" -H "Authorization: MediaBrowser Token=\"$1\"" | jq -r '.Name // empty'
 }
 
+login_name() { # prefix -> username the issued token belongs to
+  me_name "$(jq -r '.accessToken // empty' "$1.complete.json")"
+}
+
+links_json() { curl -s "$JF/sso/admin/links" "${ADMIN_AUTH[@]}"; }
+
 # ------------------------------------------------------------- plugin loaded
 
 PLUGINS=$(curl -s "$JF/Plugins" "${ADMIN_AUTH[@]}")
@@ -268,7 +328,7 @@ expect_contains "config page module served" "$CONFIG_JS" "export default"
 
 # ------------------------------------------------------------ start redirect
 
-configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false "$CLIENT_ID" true false
 START_HEADERS=$(curl -s -D - -o /dev/null -c "$WORKDIR/http/start.jar" "$JF/sso/start?returnUrl=%2Fsso%2Flink")
 LOCATION=$(printf '%s' "$START_HEADERS" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)
 expect_contains "authorize redirect has PKCE S256" "$LOCATION" "code_challenge_method=S256"
@@ -276,8 +336,19 @@ expect_contains "authorize redirect has state" "$LOCATION" "state="
 expect_contains "authorize redirect has nonce" "$LOCATION" "nonce="
 expect_not_contains "authorize redirect has no token" "$LOCATION" "AccessToken"
 
+LOGIN_COOKIE=$(printf '%s' "$START_HEADERS" | tr -d '\r' | grep -i '^set-cookie: jellyfin_oidc_login=' | tr 'A-Z' 'a-z')
+expect_contains "login cookie is set" "$LOGIN_COOKIE" "jellyfin_oidc_login="
+expect_contains "login cookie is Secure by default" "$LOGIN_COOKIE" "secure"
+
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false "$CLIENT_ID" true true
+START_HTTP=$(curl -s -D - -o /dev/null -c "$WORKDIR/http/start.jar" "$JF/sso/start?returnUrl=%2Fsso%2Flink")
+LOGIN_COOKIE=$(printf '%s' "$START_HTTP" | tr -d '\r' | grep -i '^set-cookie: jellyfin_oidc_login=' | tr 'A-Z' 'a-z')
+expect_contains "login cookie is still set for the test server" "$LOGIN_COOKIE" "jellyfin_oidc_login="
+expect_not_contains "insecure test setting drops the Secure flag" "$LOGIN_COOKIE" "secure"
+
 # --------------------------------------------------------------- allowed login
 
+configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
 sign_in alice "$WORKDIR/http/alice"
 expect_eq "allowed login returns 200" "200" "$(cat "$WORKDIR/http/alice.code")"
 ALICE_TOKEN=$(jq -r '.accessToken // empty' "$WORKDIR/http/alice.complete.json")
@@ -287,7 +358,7 @@ expect_eq "allowed non-admin stays non-admin" "false" "$(is_admin "$ALICE_ID")"
 configure "$ISSUER_BASE/alice-upper" '["media-users"]' '["admins"]' false
 sign_in alice-upper "$WORKDIR/http/alice-upper"
 expect_eq "username match is case-insensitive" "200" "$(cat "$WORKDIR/http/alice-upper.code")"
-expect_eq "case-insensitive login names alice" "alice" "$(me_name "$(jq -r '.accessToken' "$WORKDIR/http/alice-upper.complete.json")")"
+expect_eq "case-insensitive login names alice" "alice" "$(login_name "$WORKDIR/http/alice-upper")"
 
 # --------------------------------------------------------------- refusals
 
@@ -316,6 +387,18 @@ sign_in missing-name "$WORKDIR/http/no-name"
 expect_eq "missing username refused" "403" "$(cat "$WORKDIR/http/no-name.code")"
 expect_contains "missing username message" "$(cat "$WORKDIR/http/no-name.complete.json")" "did not send a username"
 
+# A provider that never sends email_verified: refused by default, allowed only
+# when the administrator turns the requirement off.
+configure "$ISSUER_BASE/no-email" '["media-users"]' '["admins"]' false
+sign_in no-email "$WORKDIR/http/no-email"
+expect_eq "missing email_verified refused by default" "403" "$(cat "$WORKDIR/http/no-email.code")"
+expect_contains "missing email_verified message" "$(cat "$WORKDIR/http/no-email.complete.json")" "did not confirm your e-mail"
+
+configure "$ISSUER_BASE/no-email" '["media-users"]' '["admins"]' false "$CLIENT_ID" false
+sign_in no-email "$WORKDIR/http/no-email-ok"
+expect_eq "missing email_verified allowed when the setting is off" "200" "$(cat "$WORKDIR/http/no-email-ok.code")"
+expect_eq "missing email_verified login names alice" "alice" "$(login_name "$WORKDIR/http/no-email-ok")"
+
 # ------------------------------------------------------------- admin grant
 
 configure "$ISSUER_BASE/carol" '["media-users"]' '["admins"]' false
@@ -330,12 +413,10 @@ expect_eq "non-admin login succeeds again" "200" "$(cat "$WORKDIR/http/alice2.co
 expect_eq "non-admin is still not admin" "false" "$(is_admin "$ALICE_ID")"
 
 # An existing admin is never demoted by a normal sign-in.
-POLICY=$(curl -s "$JF/Users/$ALICE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsAdministrator = true')
-curl -s -X POST "$JF/Users/$ALICE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$POLICY" >/dev/null
+set_admin "$ALICE_ID" true
 sign_in alice "$WORKDIR/http/alice3"
 expect_eq "existing admin is not demoted" "true" "$(is_admin "$ALICE_ID")"
-POLICY=$(curl -s "$JF/Users/$ALICE_ID" "${ADMIN_AUTH[@]}" | jq '.Policy | .IsAdministrator = false')
-curl -s -X POST "$JF/Users/$ALICE_ID/Policy" "${ADMIN_AUTH[@]}" -d "$POLICY" >/dev/null
+set_admin "$ALICE_ID" false
 
 # --------------------------------------------------------- create user + empty
 
@@ -344,12 +425,68 @@ sign_in newbie "$WORKDIR/http/newbie"
 expect_eq "create-on login returns 200" "200" "$(cat "$WORKDIR/http/newbie.code")"
 NEWBIE_ID=$(curl -s "$JF/Users" "${ADMIN_AUTH[@]}" | jq -r '.[] | select(.Name == "newbie") | .Id')
 if [ -n "$NEWBIE_ID" ]; then record "unknown user was created" ok; else record "unknown user was created" fail; fi
-expect_eq "created user can use the token" "newbie" "$(me_name "$(jq -r '.accessToken' "$WORKDIR/http/newbie.complete.json")")"
+expect_eq "created user can use the token" "newbie" "$(login_name "$WORKDIR/http/newbie")"
+
+# A created user is never an administrator, even when their groups match.
+configure "$ISSUER_BASE/newboss" '["media-users"]' '["admins"]' true
+sign_in newboss "$WORKDIR/http/newboss"
+expect_eq "created user login returns 200" "200" "$(cat "$WORKDIR/http/newboss.code")"
+NEWBOSS_ID=$(curl -s "$JF/Users" "${ADMIN_AUTH[@]}" | jq -r '.[] | select(.Name == "newboss") | .Id')
+expect_eq "created user is not an administrator" "false" "$(is_admin "$NEWBOSS_ID")"
 
 configure "$ISSUER_BASE/alice" '[]' '["admins"]' false
 sign_in alice "$WORKDIR/http/alice-none"
 expect_eq "empty allowed groups refuses everyone" "403" "$(cat "$WORKDIR/http/alice-none.code")"
 expect_contains "empty allowed groups message" "$(cat "$WORKDIR/http/alice-none.complete.json")" "not open to anyone"
+
+# ------------------------------------------------- identity binding (rename)
+
+# First sign-in under the "rename" issuer binds victim-sub to alice.
+configure "$ISSUER_BASE/rename" '["media-users"]' '["admins"]' false rename-victim
+sign_in rename-victim "$WORKDIR/http/rename-victim"
+expect_eq "first sign-in binds the identity" "200" "$(cat "$WORKDIR/http/rename-victim.code")"
+expect_eq "first sign-in names alice" "alice" "$(login_name "$WORKDIR/http/rename-victim")"
+expect_eq "link is stored for alice" "true" "$(links_json | jq -r '[.links[] | select(.issuer == "'"$ISSUER_BASE"'/rename" and .subject == "victim-sub" and .username == "alice")] | length == 1')"
+
+LINKS_FILE="$WORKDIR/jf/config/plugins/configurations/oidc/account-links.json"
+LINKS_FILE_TEXT=$(sudo -n cat "$LINKS_FILE" 2>/dev/null || docker exec "$JF_CONTAINER" cat /config/plugins/configurations/oidc/account-links.json 2>/dev/null)
+if [ -f "$LINKS_FILE" ]; then record "links are written to the plugin config directory" ok; else record "links are written to the plugin config directory" fail; fi
+expect_contains "the link file contains the subject" "$LINKS_FILE_TEXT" "victim-sub"
+expect_eq "the link file leaves no temporary files" "0" "$(find "$(dirname "$LINKS_FILE")" -name '*.tmp-*' | wc -l)"
+
+# The same identity (same sub) now claims the username "bob": the stored link
+# wins, and the Jellyfin username claim is ignored.
+configure "$ISSUER_BASE/rename" '["media-users"]' '["admins"]' false rename-self
+sign_in rename-self "$WORKDIR/http/rename-self"
+expect_eq "renamed provider account still signs in" "200" "$(cat "$WORKDIR/http/rename-self.code")"
+expect_eq "renamed provider account keeps its own user" "alice" "$(login_name "$WORKDIR/http/rename-self")"
+
+# A different identity (a different sub) claiming "alice" is refused: her
+# account is already bound to another identity.
+configure "$ISSUER_BASE/rename" '["media-users"]' '["admins"]' false rename-thief
+sign_in rename-thief "$WORKDIR/http/rename-thief"
+expect_eq "claiming a linked username is refused" "403" "$(cat "$WORKDIR/http/rename-thief.code")"
+expect_contains "claiming a linked username message" "$(cat "$WORKDIR/http/rename-thief.complete.json")" "already linked to a different"
+
+# A fresh identity claiming an existing administrator is refused even though
+# the group list would allow it.
+configure "$ISSUER_BASE/rename" '["media-users"]' '["admins"]' false rename-boss
+sign_in rename-boss "$WORKDIR/http/rename-boss"
+expect_eq "first-time link to an admin is refused" "403" "$(cat "$WORKDIR/http/rename-boss.code")"
+expect_eq "the administrator keeps the flag" "true" "$(is_admin "$BOSS_ID")"
+expect_eq "refused attempt created no link" "0" "$(links_json | jq -r '[.links[] | select(.subject == "boss-sub")] | length')"
+
+# A link whose user disappears is refused, not re-matched by name.
+configure "$ISSUER_BASE/rename" '["media-users"]' '["admins"]' false rename-frank
+sign_in rename-frank "$WORKDIR/http/rename-frank"
+expect_eq "frank signs in and is linked" "200" "$(cat "$WORKDIR/http/rename-frank.code")"
+expect_eq "frank is linked" "true" "$(links_json | jq -r '[.links[] | select(.subject == "frank-sub")] | length == 1')"
+DELETE_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$JF/Users/$FRANK_ID" "${ADMIN_AUTH[@]}")
+expect_eq "test user frank was deleted" "204" "$DELETE_CODE"
+sign_in rename-frank "$WORKDIR/http/rename-frank-gone"
+expect_eq "deleted linked user is refused" "403" "$(cat "$WORKDIR/http/rename-frank-gone.code")"
+expect_contains "deleted linked user message" "$(cat "$WORKDIR/http/rename-frank-gone.complete.json")" "no longer exists"
+expect_eq "the dead link is shown as missing" "false" "$(links_json | jq -r '[.links[] | select(.subject == "frank-sub")][0].userExists')"
 
 # ------------------------------------------------------------ Quick Connect
 
@@ -407,11 +544,29 @@ TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\
 expect_eq "test connection works" "true" "$(printf '%s' "$TEST" | jq -r '.ok')"
 expect_contains "test connection finds the authorize endpoint" "$(printf '%s' "$TEST" | jq -r '.authorizationEndpoint')" "/authorize"
 
+BAD_TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\"http://$MOCK_IP:9/nope\"}")
+expect_contains "failed connection test explains itself" "$(printf '%s' "$BAD_TEST" | jq -r '.error')" "Could not load the discovery document"
+expect_not_contains "failed connection test hides the raw exception" "$(printf '%s' "$BAD_TEST" | jq -r '.error')" "Connection refused"
+
+LINKS=$(links_json)
+expect_eq "admin link list has entries" "true" "$(printf '%s' "$LINKS" | jq -r '(.links | length) > 0')"
+expect_eq "admin link list names alice" "true" "$(printf '%s' "$LINKS" | jq -r '[.links[] | select(.username == "alice")] | length > 0')"
+
+UNLINK_BODY=$(jq -n --arg issuer "$ISSUER_BASE/rename" --arg subject "frank-sub" '{issuer: $issuer, subject: $subject}')
+UNLINKED=$(curl -s -X POST "$JF/sso/admin/unlink" "${ADMIN_AUTH[@]}" -d "$UNLINK_BODY" | jq -r '.removed')
+expect_eq "admin can remove a link" "true" "$UNLINKED"
+expect_eq "removed link is gone" "0" "$(links_json | jq -r '[.links[] | select(.subject == "frank-sub")] | length')"
+UNLINK_AGAIN=$(curl -s -X POST "$JF/sso/admin/unlink" "${ADMIN_AUTH[@]}" -d "$UNLINK_BODY" | jq -r '.removed')
+expect_eq "removing a missing link reports false" "false" "$UNLINK_AGAIN"
+
 AUDIT=$(curl -s "$JF/sso/admin/audit" "${ADMIN_AUTH[@]}")
 expect_eq "audit has entries" "true" "$(printf '%s' "$AUDIT" | jq -r '(.entries | length) > 0')"
 expect_eq "audit records a sign-in" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "sign-in")] | length > 0')"
 expect_eq "audit records a refusal" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "refused")] | length > 0')"
 expect_eq "audit records a TV link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "tv-link")] | length > 0')"
+expect_eq "audit records an account link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "account-linked")] | length > 0')"
+expect_eq "audit records an ignored username claim" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "username-ignored")] | length > 0')"
+expect_eq "audit records why a link was refused" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.detail == "UsernameLinkedToAnotherAccount")] | length > 0')"
 
 # ---------------------------------------------------------------- summary
 

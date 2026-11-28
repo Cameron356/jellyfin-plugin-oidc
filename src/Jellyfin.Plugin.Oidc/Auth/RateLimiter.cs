@@ -5,15 +5,19 @@ using System.Collections.Generic;
 namespace Jellyfin.Plugin.Oidc.Auth;
 
 /// <summary>
-/// A small in-memory sliding-window rate limiter.
+/// A small in-memory sliding-window rate limiter. Keys with no recent activity
+/// are swept out so a flood of distinct keys cannot grow the dictionary for ever.
 /// </summary>
 public sealed class RateLimiter
 {
+    private const int SweepEvery = 128;
+
     private readonly int _limit;
     private readonly TimeSpan _window;
     private readonly Func<DateTimeOffset> _clock;
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _hits = new(StringComparer.Ordinal);
     private readonly object _gate = new();
+    private int _operations;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RateLimiter"/> class.
@@ -31,6 +35,20 @@ public sealed class RateLimiter
         _limit = limit;
         _window = window;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
+    /// Gets the number of keys currently tracked. Used by tests and by the sweep.
+    /// </summary>
+    public int KeyCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _hits.Count;
+            }
+        }
     }
 
     /// <summary>
@@ -57,10 +75,12 @@ public sealed class RateLimiter
 
             if (queue.Count >= _limit)
             {
+                MaybeSweep();
                 return false;
             }
 
             queue.Enqueue(now);
+            MaybeSweep();
             return true;
         }
     }
@@ -88,6 +108,49 @@ public sealed class RateLimiter
             return queue.Count;
         }
     }
+
+    /// <summary>
+    /// Removes keys whose attempts have all left the window.
+    /// </summary>
+    /// <returns>The number of keys removed.</returns>
+    public int Sweep()
+    {
+        lock (_gate)
+        {
+            return SweepLocked();
+        }
+    }
+
+    private int SweepLocked()
+    {
+        var cutoff = _clock() - _window;
+        var removed = 0;
+        foreach (var pair in _hits)
+        {
+            // The queue is ordered oldest first, so an old head means everything
+            // in it has expired.
+            if (pair.Value.Count == 0 || pair.Value.Peek() <= cutoff)
+            {
+                if (_hits.TryRemove(pair.Key, out _))
+                {
+                    removed++;
+                }
+            }
+        }
+
+        return removed;
+    }
+
+    private void MaybeSweep()
+    {
+        if (++_operations < SweepEvery)
+        {
+            return;
+        }
+
+        _operations = 0;
+        SweepLocked();
+    }
 }
 
 /// <summary>
@@ -100,4 +163,14 @@ public sealed class LinkRateLimits
 
     /// <summary>Gets the per-IP limiter.</summary>
     public RateLimiter PerIp { get; } = new(30, TimeSpan.FromMinutes(10));
+}
+
+/// <summary>
+/// The rate limit applied to starting a sign-in. Every start triggers provider
+/// discovery, so this is the cheapest place to stop a flood.
+/// </summary>
+public sealed class SignInRateLimits
+{
+    /// <summary>Gets the per-IP limiter for /sso/start.</summary>
+    public RateLimiter PerIp { get; } = new(60, TimeSpan.FromMinutes(1));
 }

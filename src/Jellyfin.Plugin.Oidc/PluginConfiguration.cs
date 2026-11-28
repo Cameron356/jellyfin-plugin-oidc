@@ -61,6 +61,20 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool AllowCreatingNewUsers { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether a missing email_verified claim
+    /// refuses the sign-in. On by default; turn it off only for providers that
+    /// never send the claim.
+    /// </summary>
+    public bool RequireVerifiedEmail { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether cookies may be sent without the
+    /// Secure flag. Off by default: it exists only for plain-HTTP test servers,
+    /// because the TV-link page needs HTTPS in production.
+    /// </summary>
+    public bool AllowInsecureCookies { get; set; }
+
+    /// <summary>
     /// Gets or sets an optional public base URL used to build redirect URIs
     /// (for example when Jellyfin sits behind a reverse proxy).
     /// </summary>

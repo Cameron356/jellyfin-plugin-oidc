@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.Oidc.Auth;
 using MediaBrowser.Common.Api;
+using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -22,6 +23,8 @@ namespace Jellyfin.Plugin.Oidc.Api;
 public class AdminController : ControllerBase
 {
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IUserManager _users;
+    private readonly AccountLinkStore _links;
     private readonly AuditLog _audit;
     private readonly ILogger<AdminController> _log;
 
@@ -29,11 +32,20 @@ public class AdminController : ControllerBase
     /// Initializes a new instance of the <see cref="AdminController"/> class.
     /// </summary>
     /// <param name="httpClientFactory">HTTP client factory.</param>
+    /// <param name="users">Jellyfin user manager (for link display).</param>
+    /// <param name="links">Issuer+subject link store.</param>
     /// <param name="audit">Audit log.</param>
     /// <param name="log">Logger.</param>
-    public AdminController(IHttpClientFactory httpClientFactory, AuditLog audit, ILogger<AdminController> log)
+    public AdminController(
+        IHttpClientFactory httpClientFactory,
+        IUserManager users,
+        AccountLinkStore links,
+        AuditLog audit,
+        ILogger<AdminController> log)
     {
         _httpClientFactory = httpClientFactory;
+        _users = users;
+        _links = links;
         _audit = audit;
         _log = log;
     }
@@ -64,6 +76,8 @@ public class AdminController : ControllerBase
             adminGroups = config.AdminGroups,
             buttonText = config.ButtonText,
             allowCreatingNewUsers = config.AllowCreatingNewUsers,
+            requireVerifiedEmail = config.RequireVerifiedEmail,
+            allowInsecureCookies = config.AllowInsecureCookies,
             publicBaseUrl = config.PublicBaseUrl,
         });
     }
@@ -123,17 +137,28 @@ public class AdminController : ControllerBase
             return BadRequest(new { message = "A groups claim is required." });
         }
 
-        var config = plugin.Configuration;
-        config.Issuer = issuer;
-        config.ClientId = clientId;
-        if (request.ClearClientSecret)
+        var current = plugin.Configuration;
+        var config = new PluginConfiguration
         {
-            config.ClientSecret = string.Empty;
-        }
-        else if (!string.IsNullOrWhiteSpace(request.ClientSecret))
-        {
-            config.ClientSecret = request.ClientSecret.Trim();
-        }
+            Issuer = issuer,
+            ClientId = clientId,
+            ClientSecret = request.ClearClientSecret
+                ? string.Empty
+                : string.IsNullOrWhiteSpace(request.ClientSecret)
+                    ? current.ClientSecret
+                    : request.ClientSecret.Trim(),
+            UsernameClaim = usernameClaim,
+            GroupsClaim = groupsClaim,
+            AllowedGroups = CleanGroups(request.AllowedGroups),
+            AdminGroups = CleanGroups(request.AdminGroups),
+            ButtonText = string.IsNullOrWhiteSpace(request.ButtonText)
+                ? "Sign in with single sign-on"
+                : request.ButtonText.Trim(),
+            AllowCreatingNewUsers = request.AllowCreatingNewUsers,
+            RequireVerifiedEmail = request.RequireVerifiedEmail ?? current.RequireVerifiedEmail,
+            AllowInsecureCookies = request.AllowInsecureCookies ?? false,
+            PublicBaseUrl = publicBaseUrl,
+        };
 
         config.Scopes = (request.Scopes ?? string.Empty).Trim();
         if (config.Scopes.Length == 0)
@@ -141,14 +166,9 @@ public class AdminController : ControllerBase
             config.Scopes = "openid profile email";
         }
 
-        config.UsernameClaim = usernameClaim;
-        config.GroupsClaim = groupsClaim;
-        config.AllowedGroups = CleanGroups(request.AllowedGroups);
-        config.AdminGroups = CleanGroups(request.AdminGroups);
-        config.ButtonText = string.IsNullOrWhiteSpace(request.ButtonText) ? "Sign in with single sign-on" : request.ButtonText.Trim();
-        config.AllowCreatingNewUsers = request.AllowCreatingNewUsers;
-        config.PublicBaseUrl = publicBaseUrl;
-
+        // Build a complete new configuration object and swap it in one step.
+        // In-flight sign-ins read the old instance and never see a half-written
+        // configuration (for example new groups with the old issuer).
         plugin.UpdateConfiguration(config);
         _log.LogInformation("OIDC settings updated by an administrator");
 
@@ -156,6 +176,11 @@ public class AdminController : ControllerBase
         if (config.AllowedGroups.Length == 0)
         {
             warnings.Add("No allowed groups are configured: every sign-in will be refused.");
+        }
+
+        if (config.AllowInsecureCookies)
+        {
+            warnings.Add("Insecure cookies are enabled: only use this on a plain-HTTP test server.");
         }
 
         return new JsonResult(new { saved = true, warnings });
@@ -220,8 +245,69 @@ public class AdminController : ControllerBase
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
-            return new JsonResult(new { ok = false, error = "Could not load the discovery document: " + ex.Message });
+            _log.LogWarning("OIDC discovery test failed: {Type}", ex.GetType().Name);
+            return new JsonResult(new
+            {
+                ok = false,
+                error = "Could not load the discovery document (" + ex.GetType().Name + "). Check the issuer URL and that the server can reach it.",
+            });
         }
+    }
+
+    /// <summary>
+    /// Lists the stored provider-identity links. These are what bind a provider
+    /// account to a Jellyfin account; the username claim is not used after the
+    /// first sign-in.
+    /// </summary>
+    /// <returns>The links, newest activity last.</returns>
+    [HttpGet("links")]
+    public ActionResult GetLinks()
+    {
+        var rows = _links.All().Select(link =>
+        {
+            var user = _users.GetUserById(link.UserId);
+            return new
+            {
+                issuer = link.Issuer,
+                subject = link.Subject,
+                userId = link.UserId,
+                username = user?.Username ?? link.Username,
+                userExists = user is not null,
+                linkedAt = link.LinkedAt,
+            };
+        }).ToArray();
+
+        return new JsonResult(new { links = rows, loadError = _links.LastError });
+    }
+
+    /// <summary>
+    /// Removes one provider-identity link. The user is not changed in any other
+    /// way; their next sign-in goes through the first-time username match again.
+    /// </summary>
+    /// <param name="request">The link to remove.</param>
+    /// <returns>Whether a link was removed.</returns>
+    [HttpPost("unlink")]
+    public ActionResult Unlink([FromBody] UnlinkRequest request)
+    {
+        if (request is null
+            || string.IsNullOrWhiteSpace(request.Issuer)
+            || string.IsNullOrWhiteSpace(request.Subject))
+        {
+            return BadRequest(new { message = "An issuer and a subject are required." });
+        }
+
+        var removed = _links.Unlink(request.Issuer.Trim(), request.Subject.Trim());
+        if (removed is null)
+        {
+            return new JsonResult(new { removed = false });
+        }
+
+        _audit.Add("account-unlinked", SafeText.Clean(removed.Username), null);
+        _log.LogInformation(
+            "OIDC account link removed by an administrator: {User} on {Issuer}",
+            SafeText.Clean(removed.Username),
+            removed.Issuer);
+        return new JsonResult(new { removed = true });
     }
 
     /// <summary>
@@ -282,8 +368,29 @@ public class AdminController : ControllerBase
         /// <summary>Gets or sets a value indicating whether new users may be created.</summary>
         public bool AllowCreatingNewUsers { get; set; }
 
+        /// <summary>
+        /// Gets or sets a value indicating whether a missing email_verified claim
+        /// refuses the sign-in. Null keeps the current value.
+        /// </summary>
+        public bool? RequireVerifiedEmail { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether cookies may skip the Secure flag.</summary>
+        public bool? AllowInsecureCookies { get; set; }
+
         /// <summary>Gets or sets the public base URL override.</summary>
         public string? PublicBaseUrl { get; set; }
+    }
+
+    /// <summary>
+    /// A link removal request.
+    /// </summary>
+    public sealed class UnlinkRequest
+    {
+        /// <summary>Gets or sets the issuer.</summary>
+        public string? Issuer { get; set; }
+
+        /// <summary>Gets or sets the subject.</summary>
+        public string? Subject { get; set; }
     }
 
     /// <summary>

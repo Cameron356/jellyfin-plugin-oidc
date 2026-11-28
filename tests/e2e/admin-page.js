@@ -51,6 +51,22 @@ const problems = [];
   console.log('audit rows:', rows, '| first:', firstRow.replace(/\n/g, ' '));
   if (!rows) problems.push('audit table was empty');
 
+  await page.waitForSelector('#links-body tr', { timeout: 15000 });
+  const linkRows = await page.locator('#links-body tr').count();
+  const firstLink = await page.locator('#links-body tr').first().innerText();
+  console.log('link rows:', linkRows, '| first:', firstLink.replace(/\n/g, ' '));
+  if (!linkRows) problems.push('linked accounts table was empty');
+  if (!firstLink.includes('alice')) problems.push('linked accounts did not name alice');
+
+  // Remove the first link through the table's button.
+  await page.locator('#links-body tr').first().locator('button').click();
+  await page.waitForFunction(
+    (count) => document.querySelectorAll('#links-body tr').length === count - 1,
+    linkRows,
+    { timeout: 15000 }
+  );
+  console.log('unlinked one account, rows now:', await page.locator('#links-body tr').count());
+
   await page.click('#save');
   await page.waitForFunction(
     () => (document.querySelector('#save-status') || {}).textContent?.includes('Saved'),

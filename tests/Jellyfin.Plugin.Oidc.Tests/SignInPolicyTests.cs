@@ -12,21 +12,28 @@ public class SignInPolicyTests
 
     private static PolicyRequest Request(
         string? username = "alice",
+        string? subject = "sub-alice",
         string[]? groups = null,
         bool? emailVerified = true,
+        bool requireVerifiedEmail = true,
         string[]? allowed = null,
         string[]? admins = null,
         bool allowCreate = false,
+        IdentityLinkState link = IdentityLinkState.FirstSignIn,
         ExistingUser? existing = null,
-        bool exists = true) =>
-        new(
-            username,
-            groups ?? new[] { "media-users" },
-            emailVerified,
-            allowed ?? Allowed,
-            admins ?? Admins,
-            allowCreate,
-            exists ? existing ?? new ExistingUser(username ?? "alice", false, false) : null);
+        bool exists = true) => new()
+        {
+            Username = username,
+            Subject = subject,
+            Groups = groups ?? new[] { "media-users" },
+            EmailVerified = emailVerified,
+            RequireVerifiedEmail = requireVerifiedEmail,
+            AllowedGroups = allowed ?? Allowed,
+            AdminGroups = admins ?? Admins,
+            AllowCreateUsers = allowCreate,
+            Link = link,
+            ExistingUser = exists ? existing ?? new ExistingUser(username ?? "alice", false, false) : null,
+        };
 
     [Fact]
     public void Allows_user_in_allowed_group()
@@ -36,6 +43,7 @@ public class SignInPolicyTests
         Assert.True(decision.Allowed);
         Assert.Equal(RefusalReason.None, decision.Reason);
         Assert.False(decision.CreateUser);
+        Assert.True(decision.LinkIdentity);
     }
 
     [Fact]
@@ -74,6 +82,7 @@ public class SignInPolicyTests
         Assert.True(decision.Allowed);
         Assert.True(decision.CreateUser);
         Assert.False(decision.GrantAdmin);
+        Assert.True(decision.LinkIdentity);
     }
 
     [Fact]
@@ -97,11 +106,29 @@ public class SignInPolicyTests
     }
 
     [Fact]
-    public void Allows_when_email_verified_claim_is_absent()
+    public void Refuses_when_email_verified_claim_is_missing_by_default()
     {
         var decision = SignInPolicy.Evaluate(Request(emailVerified: null));
 
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.EmailVerificationMissing, decision.Reason);
+    }
+
+    [Fact]
+    public void Allows_missing_email_verified_when_the_setting_is_off()
+    {
+        var decision = SignInPolicy.Evaluate(Request(emailVerified: null, requireVerifiedEmail: false));
+
         Assert.True(decision.Allowed);
+    }
+
+    [Fact]
+    public void Still_refuses_a_false_email_verified_when_the_setting_is_off()
+    {
+        var decision = SignInPolicy.Evaluate(Request(emailVerified: false, requireVerifiedEmail: false));
+
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.EmailNotVerified, decision.Reason);
     }
 
     [Fact]
@@ -142,6 +169,15 @@ public class SignInPolicyTests
     }
 
     [Fact]
+    public void Refuses_missing_subject()
+    {
+        var decision = SignInPolicy.Evaluate(Request(subject: null));
+
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.MissingSubject, decision.Reason);
+    }
+
+    [Fact]
     public void Group_matching_is_case_insensitive()
     {
         var decision = SignInPolicy.Evaluate(Request(
@@ -159,9 +195,115 @@ public class SignInPolicyTests
         // The decision simply does not grant admin; the caller never clears it.
         var decision = SignInPolicy.Evaluate(Request(
             groups: new[] { "media-users" },
-            existing: new ExistingUser("alice", false, true)));
+            existing: new ExistingUser("alice", false, true),
+            link: IdentityLinkState.Linked));
 
         Assert.True(decision.Allowed);
         Assert.False(decision.GrantAdmin);
+    }
+
+    [Fact]
+    public void Newly_created_user_is_never_granted_admin()
+    {
+        // Account creation plus an admin group must not make a fresh account an
+        // administrator in the same request.
+        var decision = SignInPolicy.Evaluate(Request(
+            groups: new[] { "media-users", "admins" },
+            allowCreate: true,
+            exists: false));
+
+        Assert.True(decision.Allowed);
+        Assert.True(decision.CreateUser);
+        Assert.False(decision.GrantAdmin);
+    }
+
+    [Fact]
+    public void Refuses_first_link_to_an_existing_administrator_without_an_admin_group()
+    {
+        // The rename attack: a fresh identity claims the username of an admin.
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "boss",
+            groups: new[] { "media-users" },
+            existing: new ExistingUser("boss", false, true)));
+
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.FirstLinkToAdministrator, decision.Reason);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Allows_first_link_to_an_existing_administrator_from_an_admin_group()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "boss",
+            groups: new[] { "media-users", "admins" },
+            existing: new ExistingUser("boss", false, true)));
+
+        Assert.True(decision.Allowed);
+        Assert.True(decision.GrantAdmin);
+        Assert.True(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Linked_administrator_signs_in_without_an_admin_group()
+    {
+        // An established link keeps its account (and its existing flag).
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "boss",
+            groups: new[] { "media-users" },
+            link: IdentityLinkState.Linked,
+            existing: new ExistingUser("boss", false, true)));
+
+        Assert.True(decision.Allowed);
+        Assert.False(decision.GrantAdmin);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Linked_sign_in_ignores_the_username_claim()
+    {
+        // The provider account was renamed; the link still points at alice.
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "somebody-else",
+            link: IdentityLinkState.Linked,
+            existing: new ExistingUser("alice", false, false)));
+
+        Assert.True(decision.Allowed);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Linked_sign_in_does_not_require_a_username_claim()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            username: null,
+            link: IdentityLinkState.Linked,
+            existing: new ExistingUser("alice", false, false)));
+
+        Assert.True(decision.Allowed);
+    }
+
+    [Fact]
+    public void Refuses_when_the_username_match_belongs_to_another_subject()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "alice",
+            link: IdentityLinkState.UsernameLinkedElsewhere,
+            existing: new ExistingUser("alice", false, false)));
+
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.UsernameLinkedToAnotherAccount, decision.Reason);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Refuses_when_the_linked_user_was_deleted()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            link: IdentityLinkState.LinkedUserMissing,
+            exists: false));
+
+        Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.LinkedUserMissing, decision.Reason);
     }
 }

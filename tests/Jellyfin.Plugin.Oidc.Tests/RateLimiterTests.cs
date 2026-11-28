@@ -56,4 +56,57 @@ public class RateLimiterTests
         now = now.AddMinutes(2);
         Assert.Equal(0, limiter.Count("alice"));
     }
+
+    [Fact]
+    public void Idle_keys_are_swept_out()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(1, TimeSpan.FromMinutes(1), () => now);
+
+        for (var i = 0; i < 50; i++)
+        {
+            Assert.True(limiter.TryAcquire("ip-" + i));
+        }
+
+        Assert.Equal(50, limiter.KeyCount);
+
+        // Still inside the window: nothing may be dropped.
+        Assert.Equal(0, limiter.Sweep());
+        Assert.Equal(50, limiter.KeyCount);
+
+        now = now.AddMinutes(2);
+        Assert.Equal(50, limiter.Sweep());
+        Assert.Equal(0, limiter.KeyCount);
+    }
+
+    [Fact]
+    public void Active_keys_are_not_swept()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(3, TimeSpan.FromMinutes(5), () => now);
+
+        Assert.True(limiter.TryAcquire("alice"));
+        now = now.AddMinutes(4);
+        Assert.True(limiter.TryAcquire("alice"));
+
+        Assert.Equal(0, limiter.Sweep());
+        Assert.Equal(1, limiter.KeyCount);
+    }
+
+    [Fact]
+    public void Many_keys_do_not_grow_without_bound()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(1, TimeSpan.FromMinutes(1), () => now);
+
+        for (var i = 0; i < 1000; i++)
+        {
+            limiter.TryAcquire("ip-" + i);
+            now = now.AddSeconds(2);
+        }
+
+        // The automatic sweep keeps the dictionary close to one window's worth
+        // of keys instead of growing with every key ever seen.
+        Assert.True(limiter.KeyCount < 200, "keys: " + limiter.KeyCount);
+    }
 }

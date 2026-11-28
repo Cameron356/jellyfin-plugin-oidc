@@ -15,8 +15,14 @@ public enum RefusalReason
     /// <summary>The provider did not supply a username.</summary>
     MissingUsername,
 
+    /// <summary>The provider did not supply a stable subject identifier.</summary>
+    MissingSubject,
+
     /// <summary>The provider says the e-mail address is not verified.</summary>
     EmailNotVerified,
+
+    /// <summary>The provider did not say whether the e-mail address is verified.</summary>
+    EmailVerificationMissing,
 
     /// <summary>No allowed groups are configured, so everybody is refused.</summary>
     NoAllowedGroupsConfigured,
@@ -29,6 +35,15 @@ public enum RefusalReason
 
     /// <summary>The Jellyfin user is disabled.</summary>
     UserDisabled,
+
+    /// <summary>The link points at a Jellyfin user that no longer exists.</summary>
+    LinkedUserMissing,
+
+    /// <summary>The matched Jellyfin user is already linked to a different identity.</summary>
+    UsernameLinkedToAnotherAccount,
+
+    /// <summary>A first-time link to an administrator needs an admin group.</summary>
+    FirstLinkToAdministrator,
 
     /// <summary>The provider returned an error.</summary>
     ProviderError,
@@ -54,11 +69,16 @@ public static class RefusalMessages
     public static string Friendly(RefusalReason reason) => reason switch
     {
         RefusalReason.MissingUsername => "Your identity provider did not send a username, so sign-in cannot continue.",
+        RefusalReason.MissingSubject => "Your identity provider did not send a stable account identifier, so sign-in cannot continue.",
         RefusalReason.EmailNotVerified => "Your e-mail address is not verified with your identity provider.",
+        RefusalReason.EmailVerificationMissing => "Your identity provider did not confirm your e-mail address. Ask the server owner if your account should be allowed without that.",
         RefusalReason.NoAllowedGroupsConfigured => "Single sign-on is not open to anyone on this server yet. Ask the server owner for access.",
         RefusalReason.NotInAllowedGroup => "Your account is not allowed here. Ask the server owner for access.",
         RefusalReason.UserNotFound => "There is no Jellyfin account with that name. Ask the server owner to create one for you.",
         RefusalReason.UserDisabled => "That Jellyfin account is disabled. Ask the server owner for help.",
+        RefusalReason.LinkedUserMissing => "The Jellyfin account linked to this sign-in no longer exists. Ask the server owner to link it again.",
+        RefusalReason.UsernameLinkedToAnotherAccount => "This Jellyfin account is already linked to a different sign-in. Ask the server owner for help.",
+        RefusalReason.FirstLinkToAdministrator => "That Jellyfin account cannot be linked to this sign-in. Ask the server owner for help.",
         RefusalReason.ProviderError => "Sign-in with your identity provider failed. Please try again.",
         RefusalReason.InvalidState => "Your sign-in session expired. Please start again.",
         RefusalReason.SessionFailed => "The server could not create a session for that account. Check the server log.",
@@ -75,23 +95,58 @@ public static class RefusalMessages
 public sealed record ExistingUser(string Username, bool IsDisabled, bool IsAdministrator);
 
 /// <summary>
+/// How the provider identity relates to the stored issuer+subject links.
+/// </summary>
+public enum IdentityLinkState
+{
+    /// <summary>No link yet: this is the first sign-in for this subject, matched by username.</summary>
+    FirstSignIn = 0,
+
+    /// <summary>The subject is linked to an existing Jellyfin user.</summary>
+    Linked,
+
+    /// <summary>The subject is linked to a Jellyfin user that has been deleted.</summary>
+    LinkedUserMissing,
+
+    /// <summary>The username matched a Jellyfin user that is already linked to another subject.</summary>
+    UsernameLinkedElsewhere,
+}
+
+/// <summary>
 /// Everything the policy needs to make a decision.
 /// </summary>
-/// <param name="Username">Username claim value.</param>
-/// <param name="Groups">Group claims.</param>
-/// <param name="EmailVerified">The email_verified claim, if present.</param>
-/// <param name="AllowedGroups">Configured allowed groups.</param>
-/// <param name="AdminGroups">Configured admin groups.</param>
-/// <param name="AllowCreateUsers">Whether unknown users may be created.</param>
-/// <param name="ExistingUser">The matched Jellyfin user, if any.</param>
-public sealed record PolicyRequest(
-    string? Username,
-    IReadOnlyCollection<string> Groups,
-    bool? EmailVerified,
-    IReadOnlyCollection<string> AllowedGroups,
-    IReadOnlyCollection<string> AdminGroups,
-    bool AllowCreateUsers,
-    ExistingUser? ExistingUser);
+public sealed record PolicyRequest
+{
+    /// <summary>Gets the username claim value.</summary>
+    public string? Username { get; init; }
+
+    /// <summary>Gets the provider's stable subject identifier.</summary>
+    public string? Subject { get; init; }
+
+    /// <summary>Gets the group claims.</summary>
+    public IReadOnlyCollection<string> Groups { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the email_verified claim, if the provider sent one.</summary>
+    public bool? EmailVerified { get; init; }
+
+    /// <summary>Gets a value indicating whether a missing email_verified claim is a refusal.</summary>
+    public bool RequireVerifiedEmail { get; init; } = true;
+
+    /// <summary>Gets the configured allowed groups.</summary>
+    public IReadOnlyCollection<string> AllowedGroups { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets the configured admin groups.</summary>
+    public IReadOnlyCollection<string> AdminGroups { get; init; } = Array.Empty<string>();
+
+    /// <summary>Gets a value indicating whether unknown users may be created.</summary>
+    public bool AllowCreateUsers { get; init; }
+
+    /// <summary>Gets how the identity relates to the stored links.</summary>
+    public IdentityLinkState Link { get; init; } = IdentityLinkState.FirstSignIn;
+
+    /// <summary>Gets the Jellyfin user the policy acts on, if any.</summary>
+    public ExistingUser? ExistingUser { get; init; }
+}
 
 /// <summary>
 /// The outcome of the policy check.
@@ -99,13 +154,21 @@ public sealed record PolicyRequest(
 /// <param name="Allowed">True when the sign-in may proceed.</param>
 /// <param name="CreateUser">True when a new Jellyfin user must be created.</param>
 /// <param name="GrantAdmin">True when the admin flag must be granted.</param>
+/// <param name="LinkIdentity">
+/// True when the issuer+subject link must be stored for this sign-in.
+/// </param>
 /// <param name="Reason">Why the sign-in was refused.</param>
-public sealed record PolicyDecision(bool Allowed, bool CreateUser, bool GrantAdmin, RefusalReason Reason)
+public sealed record PolicyDecision(
+    bool Allowed,
+    bool CreateUser,
+    bool GrantAdmin,
+    bool LinkIdentity,
+    RefusalReason Reason)
 {
     /// <summary>Creates a refusal decision.</summary>
     /// <param name="reason">The refusal reason.</param>
     /// <returns>A decision that refuses the sign-in.</returns>
-    public static PolicyDecision Refuse(RefusalReason reason) => new(false, false, false, reason);
+    public static PolicyDecision Refuse(RefusalReason reason) => new(false, false, false, false, reason);
 }
 
 /// <summary>
@@ -115,8 +178,16 @@ public sealed record PolicyDecision(bool Allowed, bool CreateUser, bool GrantAdm
 public static class SignInPolicy
 {
     /// <summary>
-    /// Evaluates the rules. Admin is only ever granted, never removed: a user
-    /// who is not in an admin group keeps whatever flag they already have.
+    /// Evaluates the rules.
+    /// <para>
+    /// Identity is taken from the link, never from the username claim: once a
+    /// subject is bound to a Jellyfin user, a renamed provider account keeps
+    /// its original Jellyfin account and can never become somebody else.
+    /// </para>
+    /// <para>
+    /// Admin is only ever granted, never removed: a user who is not in an admin
+    /// group keeps whatever flag they already have.
+    /// </para>
     /// </summary>
     /// <param name="request">The policy input.</param>
     /// <returns>The decision.</returns>
@@ -124,7 +195,16 @@ public static class SignInPolicy
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        if (string.IsNullOrWhiteSpace(request.Username))
+        if (string.IsNullOrWhiteSpace(request.Subject))
+        {
+            return PolicyDecision.Refuse(RefusalReason.MissingSubject);
+        }
+
+        var linked = request.Link == IdentityLinkState.Linked;
+
+        // The username only matters when it is used to find the account for the
+        // very first time. Once linked, the username claim is ignored entirely.
+        if (!linked && string.IsNullOrWhiteSpace(request.Username))
         {
             return PolicyDecision.Refuse(RefusalReason.MissingUsername);
         }
@@ -132,6 +212,11 @@ public static class SignInPolicy
         if (request.EmailVerified == false)
         {
             return PolicyDecision.Refuse(RefusalReason.EmailNotVerified);
+        }
+
+        if (request.EmailVerified is null && request.RequireVerifiedEmail)
+        {
+            return PolicyDecision.Refuse(RefusalReason.EmailVerificationMissing);
         }
 
         var allowed = Normalize(request.AllowedGroups);
@@ -146,21 +231,45 @@ public static class SignInPolicy
             return PolicyDecision.Refuse(RefusalReason.NotInAllowedGroup);
         }
 
+        if (request.Link == IdentityLinkState.LinkedUserMissing)
+        {
+            return PolicyDecision.Refuse(RefusalReason.LinkedUserMissing);
+        }
+
+        if (request.Link == IdentityLinkState.UsernameLinkedElsewhere)
+        {
+            return PolicyDecision.Refuse(RefusalReason.UsernameLinkedToAnotherAccount);
+        }
+
         if (request.ExistingUser is { IsDisabled: true })
         {
             return PolicyDecision.Refuse(RefusalReason.UserDisabled);
         }
 
-        if (request.ExistingUser is null && !request.AllowCreateUsers)
+        var create = request.ExistingUser is null;
+        if (create && !request.AllowCreateUsers)
         {
             return PolicyDecision.Refuse(RefusalReason.UserNotFound);
         }
 
         var admin = Normalize(request.AdminGroups);
+        var inAdminGroup = groups.Overlaps(admin);
+
+        // A brand-new identity must not be able to claim an existing
+        // administrator account just by renaming itself to that username.
+        if (create == false
+            && request.Link == IdentityLinkState.FirstSignIn
+            && request.ExistingUser!.IsAdministrator
+            && !inAdminGroup)
+        {
+            return PolicyDecision.Refuse(RefusalReason.FirstLinkToAdministrator);
+        }
+
         return new PolicyDecision(
             Allowed: true,
-            CreateUser: request.ExistingUser is null,
-            GrantAdmin: groups.Overlaps(admin),
+            CreateUser: create,
+            GrantAdmin: create == false && inAdminGroup,
+            LinkIdentity: request.Link == IdentityLinkState.FirstSignIn,
             Reason: RefusalReason.None);
     }
 

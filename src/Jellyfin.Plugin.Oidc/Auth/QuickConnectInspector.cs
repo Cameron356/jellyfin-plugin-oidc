@@ -61,8 +61,8 @@ public static class QuickConnectInspector
     public static string DescribeDevice(QuickConnectResult request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var name = Clean(request.DeviceName);
-        var app = Clean(request.AppName);
+        var name = SafeText.Clean(request.DeviceName, 60);
+        var app = SafeText.Clean(request.AppName, 60);
         if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(app))
         {
             return "a device";
@@ -74,16 +74,5 @@ public static class QuickConnectInspector
         }
 
         return string.IsNullOrEmpty(name) ? app! : $"{name} ({app})";
-    }
-
-    private static string? Clean(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return null;
-        }
-
-        var trimmed = value.Trim();
-        return trimmed.Length <= 60 ? trimmed : trimmed[..60];
     }
 }

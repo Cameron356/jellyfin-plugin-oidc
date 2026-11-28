@@ -53,10 +53,34 @@ public class LoginStateStoreTests
         var store = new LoginStateStore();
         var handle = store.Add(Entry(DateTimeOffset.UtcNow.AddMinutes(5)));
 
-        Assert.True(store.TryGet(handle, out var entry));
+        Assert.True(store.TryGet(handle!, out var entry));
         entry.CallbackQuery = "code=abc&state=state";
 
         Assert.True(store.TryTake(handle, out var taken));
         Assert.Equal("code=abc&state=state", taken.CallbackQuery);
+    }
+
+    [Fact]
+    public void Refuses_new_flows_when_the_store_is_full()
+    {
+        var store = new LoginStateStore(maxEntries: 2);
+
+        Assert.NotNull(store.Add(Entry(DateTimeOffset.UtcNow.AddMinutes(5))));
+        Assert.NotNull(store.Add(Entry(DateTimeOffset.UtcNow.AddMinutes(5))));
+        Assert.Null(store.Add(Entry(DateTimeOffset.UtcNow.AddMinutes(5))));
+        Assert.Equal(2, store.Count);
+        Assert.Equal(2, store.MaxEntries);
+    }
+
+    [Fact]
+    public void Expired_flows_free_room_again()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var store = new LoginStateStore(TimeSpan.FromMinutes(1), () => now, maxEntries: 1);
+        Assert.NotNull(store.Add(Entry(now.AddMinutes(1))));
+        Assert.Null(store.Add(Entry(now.AddMinutes(1))));
+
+        now = now.AddMinutes(2);
+        Assert.NotNull(store.Add(Entry(now.AddMinutes(1))));
     }
 }

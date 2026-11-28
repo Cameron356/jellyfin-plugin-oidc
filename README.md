@@ -9,9 +9,10 @@ configuration (SAML, account auto-creation, role-based demotion, account linking
 does much less:
 
 * one provider, configured in the admin dashboard;
+* accounts bound to the provider's immutable subject (`sub`), not to a username that can be changed;
 * existing Jellyfin accounts only, unless account creation is explicitly enabled;
 * admin can be granted by group, never taken away;
-* no SAML, no account linking/merging, no folders/Live TV policy rewriting.
+* no SAML, no account merging, no folders/Live TV policy rewriting.
 
 Password sign-in keeps working exactly as before.
 
@@ -55,28 +56,62 @@ The redirect URI to register at your provider is:
 | Client ID | – | Public or confidential client. |
 | Client secret | empty | Empty means a public client using PKCE only. |
 | Scopes | `openid profile email` | Space separated. Add your provider's group scope if it has one. `openid` is always requested. |
-| Username claim | `preferred_username` | Must match an existing Jellyfin username (case-insensitive). |
+| Username claim | `preferred_username` | Used **once**, to find the Jellyfin account for the first sign-in. |
 | Groups claim | `groups` | Array, repeated claim, or JSON-encoded array. |
 | Allowed groups | empty | **Empty refuses everybody**, it does not mean "everyone". |
 | Admin groups | empty | Members are granted the administrator flag. Nobody is ever demoted. |
 | Login button text | `Sign in with single sign-on` | Used in the documented link snippet and the TV page. |
 | Allow creating new users | off | When off, unknown usernames are refused and logged. |
+| Require verified email | on | A missing or `false` `email_verified` claim refuses the sign-in. |
+| Allow insecure cookies | off | Testing only: lets the TV-link cookies work over plain HTTP. |
 | Public base URL override | empty | Only for reverse proxies that change the scheme/host. |
 
 Group names are compared case-insensitively.
+
+## Account binding
+
+A Jellyfin account is bound to a provider identity: the issuer plus the `sub`
+claim. The binding is stored in `account-links.json` next to the plugin settings
+and is what decides who you are on every later sign-in.
+
+1. **First sign-in.** There is no binding yet, so the username claim is matched
+   case-insensitively against the existing Jellyfin users. If it matches, the
+   binding is created and that is the last time the username matters.
+2. **Every later sign-in.** Only the binding is used. The username claim is
+   ignored, so renaming the account at the provider keeps the same Jellyfin
+   account and can never move a sign-in to a different one.
+3. **Refusals.** A first-time identity whose username matches a Jellyfin account
+   that is already bound to a different identity is refused ("already linked to
+   a different sign-in"). A first-time identity that matches an account which is
+   already an administrator is refused unless it is also in an admin group, so
+   renaming yourself to the admin's username cannot take that account over. A
+   binding whose Jellyfin user no longer exists is refused rather than re-matched.
+4. **Changing provider accounts.** If someone really gets a new provider
+   identity, an administrator removes the old binding in
+   **Dashboard → Plugins → Single sign-on (OIDC) → Linked accounts** and the
+   next sign-in makes a new one. Accounts are never merged or renamed.
+
+Why the extra work: a `preferred_username` (or email) claim is under the user's
+control at many providers. Anyone who can rename their account to `admin` could
+otherwise be matched onto the Jellyfin administrator's account. The `sub` claim
+is immutable and is issued by the provider, so it identifies a person rather
+than a name.
 
 ## What happens on sign-in
 
 1. `/sso/start` creates a state value, a nonce and a PKCE S256 verifier, then redirects to the provider.
 2. `/sso/callback` checks the state against the browser-bound login cookie.
 3. The token exchange validates the ID token: **signature via JWKS**, issuer, audience, expiry and nonce.
-4. `email_verified: false` is refused.
-5. The username must match an existing Jellyfin user (12.2's normalized, case-insensitive lookup). With
-   account creation off, no match means a refusal and a log entry. Accounts are never renamed, merged or
+4. `email_verified: false` is refused. A missing claim is refused too unless **Require verified email** is
+   turned off.
+5. The identity (`iss` + `sub`) is looked up in the account links. With no link, the username must match an
+   existing Jellyfin user (12.2's normalized, case-insensitive lookup) and the link is created. With account
+   creation off, no match means a refusal and a log entry. Accounts are never renamed, merged or silently
    relinked.
 6. Disabled accounts stay refused.
 7. If a group matches an admin group, the administrator flag is set. If not, the flag is left exactly as it
-   is – never granted, never removed.
+   is – never granted, never removed. A user created by this sign-in is never granted administrator in the
+   same request.
 8. A normal Jellyfin session is created with `ISessionManager.AuthenticateDirect`, and the access token is
    handed to the stock web client the same way it stores its own credentials. Tokens never appear in URLs
    or logs.
@@ -100,18 +135,26 @@ untouched.
 
 Quick Connect must be enabled in Jellyfin. The page needs a fresh sign-in: it uses a short-lived (15 minute)
 HMAC-signed, HttpOnly cookie created only by a successful OIDC sign-in, a CSRF token bound to that session,
-one-time codes, and rate limits per user and per IP.
+one-time codes, and rate limits per user and per IP. **The page must be served over HTTPS**: its cookies are
+always marked `Secure`. The only exception is the "Allow insecure cookies" setting, which exists for local
+plain-HTTP test servers.
 
 ## Deployment notes
 
+* **HTTPS:** the plugin sets `Secure` on both of its cookies unconditionally. `Request.IsHttps` is not
+  consulted, because behind a TLS-terminating proxy Jellyfin often sees plain HTTP.
 * **Reverse proxy:** if Jellyfin sees a different scheme/host than users do, set **Public base URL override**
-  so the redirect URI is correct. Make sure Jellyfin knows its proxies (`KnownProxies`) so forwarded headers,
-  secure cookies and real client IPs work.
+  so the redirect URI is correct. Make sure Jellyfin knows its proxies (`KnownProxies`) so forwarded headers
+  and real client IPs (which the rate limits use) work.
 * **Cookie signing key:** generated on first use at
   `<jellyfin-config>/plugins/configurations/oidc/cookie-signing.key` (0600). Back it up with the config or
   expect TV-link sessions to be invalid after a restore.
-* **In-memory state:** pending logins, rate-limit counters and the recent-activity list live in memory. A
-  restart clears them; nothing else is lost.
+* **Account links:** stored in `<jellyfin-config>/plugins/configurations/oidc/account-links.json`, written
+  through a temporary file and renamed into place. Back it up with the config: losing it means every user
+  matches by username once more. A file that cannot be read is set aside as `.bad` and reported on the
+  admin page instead of being silently replaced.
+* **In-memory state:** pending logins (capped, oldest are swept), rate-limit counters and the recent-activity
+  list live in memory. A restart clears them; nothing else is lost.
 * **One provider per server.** Several providers would need a provider selector and separate settings.
 
 ## Limitations
@@ -119,8 +162,9 @@ one-time codes, and rate limits per user and per IP.
 * ID token algorithms accepted: RS256/384/512, PS256/384/512, ES256/384/512. Symmetric (`HS*`) and `none`
   are rejected.
 * No SAML.
-* The admin activity view keeps the last 100 events (sign-ins, refusals, TV links) in memory. It never
-  stores tokens, codes or secrets.
+* The admin activity view keeps the last 100 events (sign-ins, refusals, TV links, link changes) in memory.
+  It never stores tokens, codes or secrets.
+* Account links are per issuer: change the issuer URL and every account matches by username once more.
 * Quick Connect device names are read from Jellyfin's pending request via a guarded reflection lookup of
   the internal code map, because `IQuickConnect` only exposes lookup by secret. If that ever changes the
   page still works, it just says "this device".
@@ -135,11 +179,15 @@ dotnet test  tests/Jellyfin.Plugin.Oidc.Tests -c Release
 dotnet publish src/Jellyfin.Plugin.Oidc -c Release -o publish
 ```
 
-The unit tests cover the policy rules, claim parsing, the signed-cookie/CSRF service, rate limiting, the
-login-state store, and ID-token validation (signature, issuer, audience, expiry, tampering).
+The unit tests cover the policy rules (including the identity binding rules), claim parsing, the account link
+store, the signed-cookie/CSRF service, rate limiting and its sweep, the login-state store cap, log-safe text,
+return-URL validation and page encoding, and ID-token validation (signature, issuer, audience, expiry,
+tampering).
 
 End-to-end tests start a throwaway Jellyfin 12.2 and a mock OIDC provider on a private Docker network,
-publish Jellyfin on 127.0.0.1 only, and remove everything afterwards:
+publish Jellyfin on 127.0.0.1 only, and remove everything afterwards. They include the rename attack: one
+issuer serves several stable subjects, and a subject that changes its `preferred_username` must stay on its
+own Jellyfin account.
 
 ```
 PUBLISH_DIR=$PWD/publish tests/e2e/run.sh

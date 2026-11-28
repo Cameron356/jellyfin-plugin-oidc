@@ -35,6 +35,7 @@ public class SsoController : ControllerBase
     private readonly LoginStateStore _logins;
     private readonly SessionTokenService _sessionTokens;
     private readonly LinkRateLimits _rateLimits;
+    private readonly SignInRateLimits _signInRateLimits;
     private readonly SignInService _signIn;
     private readonly IQuickConnect _quickConnect;
     private readonly AuditLog _audit;
@@ -46,6 +47,7 @@ public class SsoController : ControllerBase
     /// <param name="logins">Pending login store.</param>
     /// <param name="sessionTokens">Signed cookie service.</param>
     /// <param name="rateLimits">Link rate limits.</param>
+    /// <param name="signInRateLimits">Sign-in start rate limits.</param>
     /// <param name="signIn">Sign-in policy service.</param>
     /// <param name="quickConnect">Quick Connect service.</param>
     /// <param name="audit">Audit log.</param>
@@ -54,6 +56,7 @@ public class SsoController : ControllerBase
         LoginStateStore logins,
         SessionTokenService sessionTokens,
         LinkRateLimits rateLimits,
+        SignInRateLimits signInRateLimits,
         SignInService signIn,
         IQuickConnect quickConnect,
         AuditLog audit,
@@ -62,6 +65,7 @@ public class SsoController : ControllerBase
         _logins = logins;
         _sessionTokens = sessionTokens;
         _rateLimits = rateLimits;
+        _signInRateLimits = signInRateLimits;
         _signIn = signIn;
         _quickConnect = quickConnect;
         _audit = audit;
@@ -79,6 +83,17 @@ public class SsoController : ControllerBase
     [HttpGet("start")]
     public async Task<IActionResult> Start([FromQuery] string? returnUrl, CancellationToken cancellationToken)
     {
+        // Every start triggers provider discovery, so stop floods before the
+        // first outbound request.
+        if (!_signInRateLimits.PerIp.TryAcquire(ClientIp()))
+        {
+            _log.LogWarning("OIDC start rate limited");
+            NoStore();
+            return Html(StatusCodes.Status429TooManyRequests, Pages.Message(
+                "Too many sign-in attempts",
+                "This server is handling a lot of sign-in attempts from your network. Wait a minute and try again."));
+        }
+
         var configuration = Configuration;
         if (configuration is null || !configuration.IsConfigured)
         {
@@ -87,7 +102,7 @@ public class SsoController : ControllerBase
                 "The server owner has not configured an identity provider yet."));
         }
 
-        var safeReturn = NormalizeReturnUrl(returnUrl);
+        var safeReturn = ReturnUrl.Normalize(returnUrl);
         try
         {
             var baseUrl = GetBaseUrl(configuration);
@@ -97,7 +112,7 @@ public class SsoController : ControllerBase
             var state = await client.PrepareLoginAsync(new Parameters { { "nonce", nonce } }, cancellationToken).ConfigureAwait(false);
             if (state.IsError || string.IsNullOrEmpty(state.StartUrl))
             {
-                _log.LogWarning("OIDC start failed: {Error}", state.Error);
+                _log.LogWarning("OIDC start failed: {Error}", SafeText.Clean(state.Error, 64));
                 return Html(StatusCodes.Status502BadGateway, Pages.Message(
                     "Could not start sign-in",
                     "The identity provider did not answer correctly. Ask the server owner to check the single sign-on settings."));
@@ -110,6 +125,15 @@ public class SsoController : ControllerBase
                 ReturnUrl = safeReturn,
                 ExpiresAt = DateTimeOffset.UtcNow.Add(LoginLifetime),
             });
+
+            if (handle is null)
+            {
+                _log.LogWarning("OIDC start refused: the pending-login store is full");
+                NoStore();
+                return Html(StatusCodes.Status503ServiceUnavailable, Pages.Message(
+                    "The server is busy",
+                    "Too many sign-ins are in progress right now. Wait a minute and try again."));
+            }
 
             Response.Cookies.Append(LoginCookie, handle, CookieOptions(LoginLifetime));
             NoStore();
@@ -141,7 +165,7 @@ public class SsoController : ControllerBase
                 "Your sign-in session expired or was already used. Please start again."));
         }
 
-        var providerError = Request.Query["error"].ToString();
+        var providerError = SafeText.Clean(Request.Query["error"].ToString(), 64);
         if (!string.IsNullOrEmpty(providerError))
         {
             _audit.Add("refused", null, "provider:" + providerError);
@@ -215,14 +239,16 @@ public class SsoController : ControllerBase
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log.LogWarning("OIDC token exchange failed: {Type}: {Message}", ex.GetType().Name, ex.Message);
+            // Never log the exception message: the callback query (and the
+            // authorization code in it) can end up inside it.
+            _log.LogWarning("OIDC token exchange failed: {Type}", ex.GetType().Name);
             _audit.Add("refused", null, RefusalReason.ProviderError.ToString());
             return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.ProviderError));
         }
 
         if (result.IsError || result.User is null)
         {
-            _log.LogWarning("OIDC token validation failed: {Error}", result.Error);
+            _log.LogWarning("OIDC token validation failed: {Error}", SafeText.Clean(result.Error, 64));
             _audit.Add("refused", null, RefusalReason.ProviderError.ToString());
             return JsonError(StatusCodes.Status403Forbidden, RefusalMessages.Friendly(RefusalReason.ProviderError));
         }
@@ -248,12 +274,16 @@ public class SsoController : ControllerBase
         }
 
         var username = ClaimsReader.GetString(principal, configuration.UsernameClaim);
+        var subject = ClaimsReader.GetString(principal, "sub");
         var groups = ClaimsReader.GetGroups(principal, configuration.GroupsClaim);
         var emailVerified = ClaimsReader.GetBoolean(principal, "email_verified");
 
         // Some providers only put profile claims in the userinfo response. Only
         // ask for it when something we need is missing.
-        if ((string.IsNullOrWhiteSpace(username) || groups.Count == 0 || emailVerified is null)
+        if ((string.IsNullOrWhiteSpace(username)
+                || string.IsNullOrWhiteSpace(subject)
+                || groups.Count == 0
+                || emailVerified is null)
             && !string.IsNullOrEmpty(result.AccessToken))
         {
             try
@@ -262,6 +292,7 @@ public class SsoController : ControllerBase
                 if (!userInfo.IsError && userInfo.Claims is not null)
                 {
                     username ??= ClaimsReader.GetString(userInfo.Claims, configuration.UsernameClaim);
+                    subject ??= ClaimsReader.GetString(userInfo.Claims, "sub");
                     if (groups.Count == 0)
                     {
                         groups = ClaimsReader.GetGroups(userInfo.Claims, configuration.GroupsClaim);
@@ -277,6 +308,8 @@ public class SsoController : ControllerBase
         }
 
         var outcome = await _signIn.SignInAsync(
+            OidcOptionsFactory.NormalizeIssuer(configuration.Issuer),
+            subject,
             username,
             groups,
             emailVerified,
@@ -496,41 +529,12 @@ public class SsoController : ControllerBase
         return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
     }
 
-    private static string NormalizeReturnUrl(string? returnUrl)
-    {
-        const string fallback = "/web/index.html";
-        if (string.IsNullOrWhiteSpace(returnUrl))
-        {
-            return fallback;
-        }
-
-        var value = returnUrl.Trim();
-        if (value.Length > 512
-            || !value.StartsWith('/')
-            || value.StartsWith("//", StringComparison.Ordinal)
-            || value.Contains('\\')
-            || value.Any(char.IsControl))
-        {
-            return fallback;
-        }
-
-        return value;
-    }
+    private string ClientIp() =>
+        HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
     private static string SafeValue(string? value, string fallback, int maxLength)
     {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return fallback;
-        }
-
-        var trimmed = value.Trim();
-        if (trimmed.Any(char.IsControl))
-        {
-            return fallback;
-        }
-
-        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+        return SafeText.Clean(value, maxLength) ?? fallback;
     }
 
     private static bool IsSixDigits(string code) =>
@@ -539,7 +543,11 @@ public class SsoController : ControllerBase
     private CookieOptions CookieOptions(TimeSpan lifetime) => new()
     {
         HttpOnly = true,
-        Secure = Request.IsHttps,
+
+        // Always Secure unless an administrator explicitly opted into plain
+        // HTTP for a local test server. Never derive this from Request.IsHttps:
+        // behind a TLS-terminating proxy Jellyfin often sees plain HTTP.
+        Secure = Configuration?.AllowInsecureCookies != true,
         SameSite = SameSiteMode.Lax,
         Path = "/sso",
         IsEssential = true,

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Controller.Authentication;
 using MediaBrowser.Controller.Library;
@@ -29,11 +30,18 @@ public sealed record SignInOutcome(
 /// <summary>
 /// Applies the sign-in policy to a validated set of claims and, when allowed,
 /// creates a normal Jellyfin session for the matched user.
+/// <para>
+/// Accounts are bound to the provider's issuer + subject. The username claim is
+/// only used once, to find the account for the first sign-in; after that it is
+/// ignored, so renaming the provider account cannot move a sign-in to another
+/// Jellyfin account.
+/// </para>
 /// </summary>
 public sealed class SignInService
 {
     private readonly IUserManager _users;
     private readonly ISessionManager _sessions;
+    private readonly AccountLinkStore _links;
     private readonly AuditLog _audit;
     private readonly ILogger<SignInService> _log;
 
@@ -42,20 +50,29 @@ public sealed class SignInService
     /// </summary>
     /// <param name="users">Jellyfin user manager.</param>
     /// <param name="sessions">Jellyfin session manager.</param>
+    /// <param name="links">Issuer+subject link store.</param>
     /// <param name="audit">Audit log.</param>
     /// <param name="log">Logger.</param>
-    public SignInService(IUserManager users, ISessionManager sessions, AuditLog audit, ILogger<SignInService> log)
+    public SignInService(
+        IUserManager users,
+        ISessionManager sessions,
+        AccountLinkStore links,
+        AuditLog audit,
+        ILogger<SignInService> log)
     {
         _users = users;
         _sessions = sessions;
+        _links = links;
         _audit = audit;
         _log = log;
     }
 
     /// <summary>
     /// Evaluates the policy, updates the admin flag if (and only if) an admin
-    /// group matched, and creates a Jellyfin session.
+    /// group matched, stores the identity link and creates a Jellyfin session.
     /// </summary>
+    /// <param name="issuer">Normalized issuer the identity belongs to.</param>
+    /// <param name="subject">The provider's stable subject identifier.</param>
     /// <param name="username">Username from the identity provider.</param>
     /// <param name="groups">Groups from the identity provider.</param>
     /// <param name="emailVerified">The email_verified claim, if present.</param>
@@ -68,6 +85,8 @@ public sealed class SignInService
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The outcome.</returns>
     public async Task<SignInOutcome> SignInAsync(
+        string? issuer,
+        string? subject,
         string? username,
         IReadOnlyCollection<string> groups,
         bool? emailVerified,
@@ -81,50 +100,97 @@ public sealed class SignInService
     {
         ArgumentNullException.ThrowIfNull(configuration);
 
-        var trimmedName = username?.Trim();
-        var existing = string.IsNullOrWhiteSpace(trimmedName) ? null : _users.GetUserByName(trimmedName);
+        var cleanIssuer = OidcOptionsFactory.NormalizeIssuer(issuer);
+        var cleanSubject = SafeText.Clean(subject, 512);
+        var trimmedName = SafeText.Clean(username, 128);
 
-        ExistingUser? snapshot = null;
-        if (existing is not null)
+        var (linkState, matched) = ResolveIdentity(cleanIssuer, cleanSubject, trimmedName);
+        var existing = matched is null
+            ? null
+            : new ExistingUser(
+                matched.Username,
+                matched.HasPermission(PermissionKind.IsDisabled),
+                matched.HasPermission(PermissionKind.IsAdministrator));
+
+        var decision = SignInPolicy.Evaluate(new PolicyRequest
         {
-            snapshot = new ExistingUser(
-                existing.Username,
-                existing.HasPermission(PermissionKind.IsDisabled),
-                existing.HasPermission(PermissionKind.IsAdministrator));
-        }
-
-        var decision = SignInPolicy.Evaluate(new PolicyRequest(
-            trimmedName,
-            groups,
-            emailVerified,
-            configuration.AllowedGroups,
-            configuration.AdminGroups,
-            configuration.AllowCreatingNewUsers,
-            snapshot));
+            Username = trimmedName,
+            Subject = cleanSubject,
+            Groups = groups,
+            EmailVerified = emailVerified,
+            RequireVerifiedEmail = configuration.RequireVerifiedEmail,
+            AllowedGroups = configuration.AllowedGroups,
+            AdminGroups = configuration.AdminGroups,
+            AllowCreateUsers = configuration.AllowCreatingNewUsers,
+            Link = linkState,
+            ExistingUser = existing,
+        });
 
         if (!decision.Allowed)
         {
-            _audit.Add("refused", trimmedName, decision.Reason.ToString());
-            _log.LogInformation("OIDC sign-in refused for {User}: {Reason}", trimmedName ?? "(no username)", decision.Reason);
+            // Name the account we know about (the linked one when there is one,
+            // otherwise the claimed username) so refusals are useful in the
+            // admin view.
+            var auditName = SafeText.Clean(matched?.Username) ?? trimmedName;
+            _audit.Add("refused", auditName, decision.Reason.ToString());
+            _log.LogInformation(
+                "OIDC sign-in refused for {User}: {Reason}",
+                auditName ?? "(no username)",
+                decision.Reason);
             return new SignInOutcome(false, decision.Reason, null, false, false);
         }
 
-        var user = existing;
+        var user = matched;
         var created = false;
         if (decision.CreateUser)
         {
             user = await _users.CreateUserAsync(trimmedName!).ConfigureAwait(false);
             created = true;
-            _audit.Add("user-created", user.Username, null);
-            _log.LogInformation("OIDC sign-in created Jellyfin user {User}", user.Username);
+            _audit.Add("user-created", SafeText.Clean(user.Username), null);
+            _log.LogInformation("OIDC sign-in created Jellyfin user {User}", SafeText.Clean(user.Username));
         }
 
-        var grantedAdmin = false;
         if (user is null)
         {
             return new SignInOutcome(false, RefusalReason.UserNotFound, null, created, false);
         }
 
+        if (decision.LinkIdentity)
+        {
+            if (string.IsNullOrEmpty(cleanIssuer) || string.IsNullOrEmpty(cleanSubject))
+            {
+                _audit.Add("refused", user.Username, RefusalReason.MissingSubject.ToString());
+                return new SignInOutcome(false, RefusalReason.MissingSubject, null, created, false);
+            }
+
+            var linkResult = _links.Link(cleanIssuer, cleanSubject, user.Id, user.Username);
+            if (linkResult is AccountLinkResult.UserLinkedToOtherSubject or AccountLinkResult.SubjectLinkedToOtherUser)
+            {
+                _audit.Add("refused", user.Username, "identity-already-linked");
+                _log.LogWarning(
+                    "OIDC sign-in refused for {User}: the identity is already linked to another account ({Result})",
+                    user.Username,
+                    linkResult);
+                return new SignInOutcome(false, RefusalReason.UsernameLinkedToAnotherAccount, null, created, false);
+            }
+
+            _audit.Add("account-linked", user.Username, null);
+            _log.LogInformation("OIDC sign-in linked {User} to a provider identity", user.Username);
+        }
+        else if (linkState == IdentityLinkState.Linked
+                 && !string.IsNullOrEmpty(trimmedName)
+                 && !string.Equals(trimmedName, user.Username, StringComparison.OrdinalIgnoreCase))
+        {
+            // Worth seeing in the audit view: the provider account changed its
+            // name, and the stored link kept the sign-in on the same account.
+            _audit.Add("username-ignored", user.Username, trimmedName);
+            _log.LogInformation(
+                "OIDC sign-in for {User} ignored the provider username claim {Claim}",
+                user.Username,
+                trimmedName);
+        }
+
+        var grantedAdmin = false;
         if (decision.GrantAdmin && !user.HasPermission(PermissionKind.IsAdministrator))
         {
             user.SetPermission(PermissionKind.IsAdministrator, true);
@@ -158,5 +224,49 @@ public sealed class SignInService
             _log.LogWarning("OIDC sign-in could not create a session for {User}: {Type}", user.Username, ex.GetType().Name);
             return new SignInOutcome(false, RefusalReason.SessionFailed, null, created, grantedAdmin);
         }
+    }
+
+    /// <summary>
+    /// Works out which Jellyfin account this sign-in belongs to: the stored
+    /// link when there is one, otherwise a case-insensitive username match.
+    /// </summary>
+    private (IdentityLinkState State, User? User) ResolveIdentity(
+        string issuer,
+        string? subject,
+        string? username)
+    {
+        if (string.IsNullOrEmpty(issuer) || subject is null)
+        {
+            return (IdentityLinkState.FirstSignIn, null);
+        }
+
+        if (_links.TryGet(issuer, subject, out var link))
+        {
+            var linked = _users.GetUserById(link.UserId);
+            if (linked is null)
+            {
+                return (IdentityLinkState.LinkedUserMissing, null);
+            }
+
+            return (IdentityLinkState.Linked, linked);
+        }
+
+        if (username is null)
+        {
+            return (IdentityLinkState.FirstSignIn, null);
+        }
+
+        var byName = _users.GetUserByName(username);
+        if (byName is null)
+        {
+            return (IdentityLinkState.FirstSignIn, null);
+        }
+
+        if (_links.FindForUser(issuer, byName.Id) is not null)
+        {
+            return (IdentityLinkState.UsernameLinkedElsewhere, byName);
+        }
+
+        return (IdentityLinkState.FirstSignIn, byName);
     }
 }

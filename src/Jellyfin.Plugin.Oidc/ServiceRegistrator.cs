@@ -19,12 +19,20 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<AuditLog>();
         serviceCollection.AddSingleton<LoginStateStore>();
         serviceCollection.AddSingleton<LinkRateLimits>();
+        serviceCollection.AddSingleton<SignInRateLimits>();
         serviceCollection.AddSingleton<SignInService>();
         serviceCollection.AddSingleton(sp =>
         {
             var paths = sp.GetRequiredService<IApplicationPaths>();
-            var directory = Path.Combine(paths.PluginConfigurationsPath, "oidc");
-            return SessionTokenService.LoadOrCreate(directory);
+            return AccountLinkStore.LoadOrCreate(PluginDirectory(paths));
+        });
+        serviceCollection.AddSingleton(sp =>
+        {
+            var paths = sp.GetRequiredService<IApplicationPaths>();
+            return SessionTokenService.LoadOrCreate(PluginDirectory(paths));
         });
     }
+
+    private static string PluginDirectory(IApplicationPaths paths) =>
+        Path.Combine(paths.PluginConfigurationsPath, "oidc");
 }

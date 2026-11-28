@@ -1,5 +1,6 @@
 using System;
 using System.Net;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Jellyfin.Plugin.Oidc.Auth;
 
@@ -54,6 +55,25 @@ public static class Pages
         .device { font-weight: 600; color: #fff; }
         code { background: #101218; padding: .1rem .35rem; border-radius: 5px; }
         """;
+
+    /// <summary>
+    /// Serializer used for values placed inside a script block. The encoder is
+    /// stated explicitly so that a change to the default encoder cannot quietly
+    /// reintroduce a script breakout.
+    /// </summary>
+    private static readonly JsonSerializerOptions ScriptJson = new()
+    {
+        Encoder = JavaScriptEncoder.Default,
+    };
+
+    /// <summary>
+    /// Turns a value into a JavaScript string literal that cannot end the
+    /// surrounding script block.
+    /// </summary>
+    /// <param name="value">The value to embed.</param>
+    /// <returns>A quoted, HTML-safe JSON string.</returns>
+    public static string ScriptString(string value) =>
+        JsonSerializer.Serialize(value ?? string.Empty, ScriptJson);
 
     /// <summary>
     /// A plain message page.
@@ -209,8 +229,8 @@ public static class Pages
 
         return template
             .Replace("%%STYLE%%", SharedStyle, StringComparison.Ordinal)
-            .Replace("%%HANDLE%%", JsonSerializer.Serialize(handle), StringComparison.Ordinal)
-            .Replace("%%RETURN%%", JsonSerializer.Serialize(returnUrl), StringComparison.Ordinal);
+            .Replace("%%HANDLE%%", ScriptString(handle), StringComparison.Ordinal)
+            .Replace("%%RETURN%%", ScriptString(returnUrl), StringComparison.Ordinal);
     }
 
     /// <summary>

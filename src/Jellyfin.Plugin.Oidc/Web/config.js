@@ -49,6 +49,8 @@ export default function (view) {
     q("adminGroups").value = arrayToLines(config.adminGroups);
     q("buttonText").value = config.buttonText || "";
     q("allowCreate").checked = !!config.allowCreatingNewUsers;
+    q("requireVerifiedEmail").checked = config.requireVerifiedEmail !== false;
+    q("allowInsecureCookies").checked = !!config.allowInsecureCookies;
     q("publicBaseUrl").value = config.publicBaseUrl || "";
     q("secret-state").textContent = config.hasClientSecret
       ? "A client secret is stored. Leave the field blank to keep it."
@@ -78,6 +80,8 @@ export default function (view) {
       adminGroups: linesToArray(q("adminGroups").value),
       buttonText: q("buttonText").value.trim(),
       allowCreatingNewUsers: q("allowCreate").checked,
+      requireVerifiedEmail: q("requireVerifiedEmail").checked,
+      allowInsecureCookies: q("allowInsecureCookies").checked,
       publicBaseUrl: q("publicBaseUrl").value.trim(),
     };
   }
@@ -125,6 +129,92 @@ export default function (view) {
     event.preventDefault();
     loadAudit();
   });
+
+  q("refresh-links").addEventListener("click", (event) => {
+    event.preventDefault();
+    loadLinks();
+  });
+
+  async function unlink(issuer, subject) {
+    try {
+      const response = await ApiClient.ajax({
+        type: "POST",
+        url: url("unlink"),
+        data: JSON.stringify({ issuer: issuer, subject: subject }),
+        contentType: "application/json",
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        showLinksError(result.message || "Could not remove the link.");
+        return;
+      }
+
+      await loadLinks();
+      await loadAudit();
+    } catch (error) {
+      showLinksError("Could not remove the link: " + error);
+    }
+  }
+
+  function showLinksError(message) {
+    const box = q("links-error");
+    box.hidden = !message;
+    box.textContent = message || "";
+  }
+
+  async function loadLinks() {
+    const body = q("links-body");
+    body.innerHTML = "";
+    showLinksError("");
+    let links = [];
+    try {
+      const data = await ApiClient.getJSON(url("links"));
+      links = data.links || [];
+      if (data.loadError) showLinksError(data.loadError);
+    } catch (error) {
+      showLinksError("Could not load the linked accounts: " + error);
+      return;
+    }
+
+    if (!links.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 5;
+      cell.textContent = "No accounts are linked yet. The first sign-in makes the link.";
+      row.appendChild(cell);
+      body.appendChild(row);
+      return;
+    }
+
+    links.forEach((link) => {
+      const row = document.createElement("tr");
+      const values = [
+        link.username || "(deleted user)",
+        link.issuer || "",
+        link.subject || "",
+        new Date(link.linkedAt).toLocaleString(),
+      ];
+      values.forEach((value, index) => {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        if (index === 0 && !link.userExists) cell.style.color = "#ff8b8b";
+        row.appendChild(cell);
+      });
+
+      const actions = document.createElement("td");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "raised button-alt";
+      button.textContent = "Unlink";
+      button.addEventListener("click", () => {
+        button.disabled = true;
+        unlink(link.issuer, link.subject);
+      });
+      actions.appendChild(button);
+      row.appendChild(actions);
+      body.appendChild(row);
+    });
+  }
 
   q("oidc-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -189,5 +279,6 @@ export default function (view) {
   });
 
   loadConfig();
+  loadLinks();
   loadAudit();
 }

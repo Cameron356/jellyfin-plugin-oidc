@@ -82,6 +82,28 @@
             </div>
 
             <div class="inputContainer">
+              <label class="checkboxContainer">
+                <input id="requireVerifiedEmail" is="emby-checkbox" type="checkbox" />
+                <span>Require a verified e-mail address</span>
+              </label>
+              <div class="fieldDescription">
+                On by default: a missing or false <code>email_verified</code> claim refuses the sign-in. Turn this off
+                only if your provider never sends the claim.
+              </div>
+            </div>
+
+            <div class="inputContainer">
+              <label class="checkboxContainer">
+                <input id="allowInsecureCookies" is="emby-checkbox" type="checkbox" />
+                <span>Allow insecure cookies (plain-HTTP test servers only)</span>
+              </label>
+              <div class="fieldDescription">
+                Off by default. Cookies are always marked <code>Secure</code>, which the TV-link page needs. Enable
+                this only for a local test server without HTTPS.
+              </div>
+            </div>
+
+            <div class="inputContainer">
               <label class="inputLabel inputLabelUnfocused" for="publicBaseUrl">Public base URL override</label>
               <input id="publicBaseUrl" is="emby-input" type="url" placeholder="https://jellyfin.example.com" />
               <div class="fieldDescription">Only needed behind a reverse proxy that changes the scheme or host.</div>
@@ -99,6 +121,29 @@
           </form>
 
           <div id="test-result" class="notice" hidden></div>
+
+          <h2>Linked accounts</h2>
+          <p class="fieldDescription">
+            Each Jellyfin account is bound to one provider identity (issuer + subject). The username is only used the
+            first time, to find the account; after that it is ignored, so a renamed provider account keeps its
+            Jellyfin account. Remove a link if someone's provider account really changed.
+          </p>
+          <div id="links-error" class="notice bad" hidden></div>
+          <button is="emby-button" id="refresh-links" type="button" class="raised button-alt">
+            <span>Refresh</span>
+          </button>
+          <table class="detailTable" style="margin-top: 1em">
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Issuer</th>
+                <th>Subject</th>
+                <th>Linked</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="links-body"></tbody>
+          </table>
 
           <h2>Recent activity</h2>
           <p class="fieldDescription">The last 100 sign-ins, refusals and TV links since the server started. Never contains tokens or codes.</p>

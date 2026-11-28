@@ -32,8 +32,12 @@ public sealed class LoginStateEntry
 /// </summary>
 public sealed class LoginStateStore
 {
+    /// <summary>Default maximum number of pending flows kept at once.</summary>
+    public const int DefaultMaxEntries = 2048;
+
     private readonly ConcurrentDictionary<string, LoginStateEntry> _entries = new(StringComparer.Ordinal);
     private readonly TimeSpan _lifetime;
+    private readonly int _maxEntries;
     private readonly Func<DateTimeOffset> _clock;
 
     /// <summary>
@@ -41,21 +45,47 @@ public sealed class LoginStateStore
     /// </summary>
     /// <param name="lifetime">How long a flow may take. Defaults to 10 minutes.</param>
     /// <param name="clock">Clock override for tests.</param>
-    public LoginStateStore(TimeSpan? lifetime = null, Func<DateTimeOffset>? clock = null)
+    /// <param name="maxEntries">Maximum number of pending flows.</param>
+    public LoginStateStore(
+        TimeSpan? lifetime = null,
+        Func<DateTimeOffset>? clock = null,
+        int maxEntries = DefaultMaxEntries)
     {
+        if (maxEntries < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntries));
+        }
+
         _lifetime = lifetime ?? TimeSpan.FromMinutes(10);
+        _maxEntries = maxEntries;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
     /// <summary>
-    /// Stores a flow and returns the opaque handle to remember in the cookie.
+    /// Gets the maximum number of pending flows.
+    /// </summary>
+    public int MaxEntries => _maxEntries;
+
+    /// <summary>
+    /// Gets the number of pending flows right now.
+    /// </summary>
+    public int Count => _entries.Count;
+
+    /// <summary>
+    /// Stores a flow and returns the opaque handle to remember in the cookie, or
+    /// null when the store is full (the caller should ask the browser to retry).
     /// </summary>
     /// <param name="entry">The entry (its ExpiresAt should already be set).</param>
-    /// <returns>The handle.</returns>
-    public string Add(LoginStateEntry entry)
+    /// <returns>The handle, or null when there is no room.</returns>
+    public string? Add(LoginStateEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
         Cleanup();
+        if (_entries.Count >= _maxEntries)
+        {
+            return null;
+        }
+
         var handle = Tokens.Random(32);
         _entries[handle] = entry;
         return handle;
