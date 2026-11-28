@@ -17,6 +17,24 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+function updateLoginButtonStatus(config) {
+  const element = document.getElementById("login-button-status");
+  if (!element) return;
+  const on = !!config.showLoginButton;
+  let message;
+  if (!on) {
+    message = "Off. The login page keeps its normal Jellyfin buttons.";
+  } else if (config.fileTransformationDetected && config.loginButtonRegistered) {
+    message = "File Transformation detected: the button is added to the login page.";
+  } else if (config.fileTransformationDetected) {
+    message = "File Transformation detected, but the injection is not active yet. Save again or restart Jellyfin.";
+  } else {
+    message = "File Transformation was not found, so the button is not added. Install it and restart Jellyfin, or add the script tag below to web/index.html.";
+  }
+  element.textContent = message;
+  element.style.color = on && !config.loginButtonRegistered ? "#ffa94d" : "";
+}
+
 export default function (view) {
   const q = (id) => view.querySelector("#" + id);
   const url = (path) => ApiClient.getUrl("sso/admin/" + path);
@@ -29,6 +47,7 @@ export default function (view) {
     const text = (q("buttonText").value || "Sign in with single sign-on").trim();
     q("branding-snippet").textContent =
       '<p><a href="/sso/start">' + escapeHtml(text) + "</a></p>";
+    q("script-snippet").textContent = '<script src="/sso/login.js" defer></script>';
   }
 
   function showStatus(message, isError) {
@@ -60,6 +79,8 @@ export default function (view) {
     q("allowedGroups").value = arrayToLines(config.allowedGroups);
     q("adminGroups").value = arrayToLines(config.adminGroups);
     q("buttonText").value = config.buttonText || "";
+    q("showLoginButton").checked = !!config.showLoginButton;
+    updateLoginButtonStatus(config);
     q("firstSignInMode").value = config.firstSignInMode === "trust-username" ? "trust-username" : "admin-approval";
     q("trustConfirm").value = "";
     q("allowCreate").checked = !!config.allowCreatingNewUsers;
@@ -95,6 +116,7 @@ export default function (view) {
       allowedGroups: linesToArray(q("allowedGroups").value),
       adminGroups: linesToArray(q("adminGroups").value),
       buttonText: q("buttonText").value.trim(),
+      showLoginButton: q("showLoginButton").checked,
       firstSignInMode: q("firstSignInMode").value,
       confirmUnsafeFirstSignIn:
         q("firstSignInMode").value === "trust-username" && q("trustConfirm").value.trim() === "I understand",

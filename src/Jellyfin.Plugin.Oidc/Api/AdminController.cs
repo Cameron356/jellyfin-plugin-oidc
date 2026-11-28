@@ -9,6 +9,7 @@ using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Oidc.Auth;
+using Jellyfin.Plugin.Oidc.Web;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
@@ -83,6 +84,9 @@ public class AdminController : ControllerBase
             allowedGroups = config.AllowedGroups,
             adminGroups = config.AdminGroups,
             buttonText = config.ButtonText,
+            showLoginButton = config.ShowLoginButton,
+            fileTransformationDetected = LoginButton.IsFileTransformationAvailable(),
+            loginButtonRegistered = LoginButton.IsRegistered,
             firstSignInMode = config.FirstSignInMode == FirstSignInMode.TrustUsername
                 ? "trust-username"
                 : "admin-approval",
@@ -195,6 +199,7 @@ public class AdminController : ControllerBase
             ButtonText = string.IsNullOrWhiteSpace(request.ButtonText)
                 ? "Sign in with single sign-on"
                 : request.ButtonText.Trim(),
+            ShowLoginButton = request.ShowLoginButton ?? current.ShowLoginButton,
             FirstSignInMode = firstSignInMode,
             AllowCreatingNewUsers = request.AllowCreatingNewUsers,
             RequireVerifiedEmail = request.RequireVerifiedEmail ?? current.RequireVerifiedEmail,
@@ -215,6 +220,21 @@ public class AdminController : ControllerBase
         _log.LogInformation("OIDC settings updated by an administrator");
 
         var warnings = new List<string>();
+        if (config.ShowLoginButton)
+        {
+            if (!LoginButton.TryRegister(_log))
+            {
+                warnings.Add(
+                    "The login-page button is on, but the File Transformation plugin was not found. Install it and "
+                    + "restart Jellyfin, or add <script src=\"/sso/login.js\" defer></script> to web/index.html. Until "
+                    + "then the button does not appear.");
+            }
+        }
+        else
+        {
+            LoginButton.TryUnregister(_log);
+        }
+
         if (config.AllowedGroups.Length == 0)
         {
             warnings.Add("No allowed groups are configured: every sign-in will be refused.");
@@ -800,6 +820,12 @@ public class AdminController : ControllerBase
 
         /// <summary>Gets or sets the button text.</summary>
         public string? ButtonText { get; set; }
+
+        /// <summary>
+        /// Gets or sets a value indicating whether the sign-in button is added
+        /// to the login page. Null keeps the current value.
+        /// </summary>
+        public bool? ShowLoginButton { get; set; }
 
         /// <summary>
         /// Gets or sets the first sign-in mode: <c>admin-approval</c> or

@@ -1,5 +1,6 @@
 using System.IO;
 using Jellyfin.Plugin.Oidc.Auth;
+using Jellyfin.Plugin.Oidc.Web;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
@@ -22,6 +23,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<SignInRateLimits>();
         serviceCollection.AddSingleton<PendingRequestStore>();
         serviceCollection.AddSingleton<SignInService>();
+        serviceCollection.AddHostedService<LoginButtonRegistrationService>();
         serviceCollection.AddSingleton(sp =>
         {
             var paths = sp.GetRequiredService<IApplicationPaths>();

@@ -57,6 +57,14 @@ public class PluginConfiguration : BasePluginConfiguration
     public string ButtonText { get; set; } = "Sign in with single sign-on";
 
     /// <summary>
+    /// Gets or sets a value indicating whether the plugin adds its sign-in
+    /// button to the web client's login page. Off by default. The button
+    /// navigates to the provider in a browser and uses a Quick Connect
+    /// hand-off inside app shells, so the app itself ends up signed in.
+    /// </summary>
+    public bool ShowLoginButton { get; set; }
+
+    /// <summary>
     /// Gets or sets what happens on an identity's first sign-in (no stored
     /// link). Admin approval is the safe default: nothing is linked until an
     /// administrator chooses the Jellyfin account.

@@ -136,6 +136,20 @@
               <div class="fieldDescription">Only needed behind a reverse proxy that changes the scheme or host.</div>
             </div>
 
+            <div class="inputContainer">
+              <label class="checkboxContainer">
+                <input id="showLoginButton" is="emby-checkbox" type="checkbox" />
+                <span>Show the sign-in button on the login page</span>
+              </label>
+              <div class="fieldDescription">
+                Off by default. Adds one button to the web client's login page. In a browser it opens the normal
+                sign-in flow; inside the official apps it uses Quick Connect so the app itself is signed in.
+                The injection needs the <strong>File Transformation</strong> plugin (it is added automatically);
+                without it, add the script tag shown below to <code>web/index.html</code>.
+              </div>
+              <div class="fieldDescription" id="login-button-status"></div>
+            </div>
+
             <div>
               <button is="emby-button" id="save" type="submit" class="raised button-submit">
                 <span>Save</span>
@@ -248,7 +262,15 @@
 
           <h2>Sign-in button</h2>
           <p class="fieldDescription">
-            Add this to Dashboard &rarr; General &rarr; Branding &rarr; Login disclaimer. It is plain HTML, so it is safe to paste:
+            <strong>Recommended:</strong> turn on <strong>Show the sign-in button on the login page</strong> above. It
+            works in a browser and inside the official apps. With the File Transformation plugin installed the tag is
+            added automatically. Without it, add this once to the web client's <code>index.html</code>, just before
+            <code>&lt;/body&gt;</code>:
+          </p>
+          <pre id="script-snippet" style="white-space: pre-wrap; background: #101218; padding: 1em; border-radius: 8px"></pre>
+          <p class="fieldDescription">
+            The old Login disclaimer link is browser-only: app shells do not follow it (the request never leaves the
+            app). If you still want it for browsers:
           </p>
           <pre id="branding-snippet" style="white-space: pre-wrap; background: #101218; padding: 1em; border-radius: 8px"></pre>
           <p class="fieldDescription">

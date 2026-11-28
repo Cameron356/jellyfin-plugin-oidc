@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Threading;
@@ -383,21 +382,47 @@ public class SsoController : ControllerBase
     }
 
     /// <summary>
+    /// The button script loaded by the web client's login page. The login
+    /// button setting decides whether the script does anything.
+    /// </summary>
+    /// <returns>JavaScript.</returns>
+    [HttpGet("login.js")]
+    public IActionResult LoginScript()
+    {
+        NoStore();
+        var configuration = Configuration;
+        var enabled = configuration?.ShowLoginButton == true;
+        var buttonText = string.IsNullOrWhiteSpace(configuration?.ButtonText)
+            ? "Sign in with single sign-on"
+            : configuration!.ButtonText;
+        var linkBase = configuration?.PublicBaseUrl?.Trim().TrimEnd('/') ?? string.Empty;
+
+        return new ContentResult
+        {
+            StatusCode = StatusCodes.Status200OK,
+            Content = Pages.LoginScript(buttonText, enabled, linkBase),
+            ContentType = "application/javascript; charset=utf-8",
+        };
+    }
+
+    /// <summary>
     /// The TV-link page.
     /// </summary>
+    /// <param name="code">Optional six-digit code to pre-fill.</param>
     /// <returns>HTML.</returns>
     [HttpGet("link")]
-    public IActionResult Link()
+    public IActionResult Link([FromQuery] string? code)
     {
         NoStore();
         var configuration = Configuration!;
         var buttonText = string.IsNullOrWhiteSpace(configuration.ButtonText) ? "Sign in" : configuration.ButtonText;
+        var safeCode = QuickConnectCode.Normalize(code);
         if (!TryGetSession(out var session))
         {
-            return Html(StatusCodes.Status200OK, Pages.LinkSignIn(buttonText));
+            return Html(StatusCodes.Status200OK, Pages.LinkSignIn(buttonText, safeCode));
         }
 
-        return Html(StatusCodes.Status200OK, Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session)));
+        return Html(StatusCodes.Status200OK, Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session), safeCode));
     }
 
     /// <summary>
@@ -431,8 +456,8 @@ public class SsoController : ControllerBase
             return new JsonResult(new { found = false, message = limitMessage }) { StatusCode = StatusCodes.Status429TooManyRequests };
         }
 
-        var code = (request.Code ?? string.Empty).Trim();
-        if (!IsSixDigits(code))
+        var code = QuickConnectCode.Normalize(request.Code);
+        if (code is null)
         {
             return new JsonResult(new { found = false, message = "Enter the 6-digit code shown on the TV." }) { StatusCode = StatusCodes.Status400BadRequest };
         }
@@ -480,8 +505,8 @@ public class SsoController : ControllerBase
             return Html(StatusCodes.Status429TooManyRequests, Pages.LinkResult(false, limitMessage));
         }
 
-        var code = (request.Code ?? string.Empty).Trim();
-        if (!IsSixDigits(code))
+        var code = QuickConnectCode.Normalize(request.Code);
+        if (code is null)
         {
             return Html(StatusCodes.Status400BadRequest, Pages.LinkResult(false, "Enter the 6-digit code shown on the TV."));
         }
@@ -599,9 +624,6 @@ public class SsoController : ControllerBase
     {
         return SafeText.Clean(value, maxLength) ?? fallback;
     }
-
-    private static bool IsSixDigits(string code) =>
-        code.Length == 6 && code.All(char.IsAsciiDigit);
 
     private CookieOptions CookieOptions(TimeSpan lifetime) => new()
     {

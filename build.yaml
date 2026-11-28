@@ -1,6 +1,6 @@
 name: "OIDC Authentication"
 guid: "5b0f2c6e-8a41-4d3b-9d7a-2f1c9e4b7a10"
-version: "1.0.0.0"
+version: "1.1.0.0"
 targetAbi: "12.2.0.0"
 framework: "net10.0"
 owner: "Cameron356"
@@ -20,4 +20,6 @@ artifacts:
   - "Microsoft.IdentityModel.Tokens.dll"
   - "Microsoft.Bcl.Cryptography.dll"
 changelog: |
+  1.1.0.0: Sign-in button on the login page that also works inside the official apps (Quick Connect hand-off),
+    optional injection through File Transformation, and /sso/link?code= pre-fill.
   1.0.0.0: Initial release for Jellyfin 12.2

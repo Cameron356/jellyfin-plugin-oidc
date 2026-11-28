@@ -13,6 +13,9 @@
 #   PUBLISH_DIR   directory containing the built plugin DLLs (required)
 #   WORKDIR       scratch directory (default /tmp/jellyfin-oidc-e2e)
 #   JF_PORT       host port for the throwaway Jellyfin (default 18196)
+#   FT_ZIP        optional Release-12.x zip of the File Transformation plugin
+#                 to install into the throwaway server (tests the injection);
+#                 from github.com/IAmParadox27/jellyfin-plugin-file-transformation/releases
 #   KEEP=1        keep containers and scratch directory for debugging
 #
 set -uo pipefail
@@ -24,6 +27,7 @@ JF_PORT=${JF_PORT:-18196}
 MOCK_IP=${MOCK_IP:-10.243.0.10}
 SUBNET=${SUBNET:-10.243.0.0/24}
 KEEP=${KEEP:-0}
+FT_ZIP=${FT_ZIP:-}
 
 NET=jfsso-e2e
 JF_CONTAINER=jfsso-e2e-jellyfin
@@ -148,6 +152,15 @@ cp "$PUBLISH_DIR/Jellyfin.Plugin.Oidc.dll" \
    "$PUBLISH_DIR/Microsoft.IdentityModel.Tokens.dll" \
    "$PUBLISH_DIR/Microsoft.Bcl.Cryptography.dll" \
    "$WORKDIR/jf/config/plugins/OIDC/"
+
+if [ -n "$FT_ZIP" ] && [ -f "$FT_ZIP" ]; then
+  mkdir -p "$WORKDIR/jf/config/plugins/FileTransformation"
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
+    "$FT_ZIP" "$WORKDIR/jf/config/plugins/FileTransformation" || exit 3
+  echo "File Transformation installed in the throwaway server"
+else
+  echo "FT_ZIP not set: File Transformation is absent (testing the graceful path)"
+fi
 
 docker network create --subnet "$SUBNET" "$NET" >/dev/null || exit 3
 
@@ -366,6 +379,17 @@ expect_contains "config page served" "$CONFIG_PAGE" 'data-controller="__plugin/O
 CONFIG_JS=$(curl -s "$JF/web/configurationpage?name=OIDC.js")
 expect_contains "config page module served" "$CONFIG_JS" "export default"
 
+# ------------------------------------------------------- login page button
+
+LOGIN_JS_HEADERS=$(curl -s -D - -o /dev/null "$JF/sso/login.js")
+expect_eq "login script is served" "200" "$(printf '%s' "$LOGIN_JS_HEADERS" | head -1 | awk '{print $2}')"
+expect_contains "login script is JavaScript" "$(printf '%s' "$LOGIN_JS_HEADERS" | tr -d '\r' | grep -i '^content-type:')" "javascript"
+expect_contains "login script disables itself when the setting is off" "$(curl -s "$JF/sso/login.js")" '"enabled":false'
+expect_eq "login button defaults to off" "false" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.showLoginButton')"
+expect_not_contains "index.html has no login script by default" \
+  "$(curl -s "$JF/web/index.html")" "/sso/login.js"
+
 # ---------------------------------------------------------- defaults/guardrails
 
 # Saving without a first-sign-in mode keeps the default (admin approval).
@@ -380,6 +404,48 @@ DEFAULT_BODY=$(jq -n \
 curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$DEFAULT_BODY" | jq -e '.saved == true' >/dev/null
 expect_eq "first sign-in defaults to admin approval" "admin-approval" \
   "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.firstSignInMode')"
+
+# Enabling the login button makes /sso/login.js active and, when File
+# Transformation is installed, adds its script tag to index.html. Without File
+# Transformation the page must stay untouched and saving must warn.
+ENABLE_BODY=$(printf '%s' "$DEFAULT_BODY" | jq '.showLoginButton = true')
+ENABLE_RESULT=$(curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$ENABLE_BODY")
+expect_eq "enabling the login button saves" "true" "$(printf '%s' "$ENABLE_RESULT" | jq -r '.saved // false')"
+BUTTON_CONFIG=$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}")
+expect_eq "login button setting is stored" "true" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.showLoginButton')"
+expect_contains "login script is enabled after saving" "$(curl -s "$JF/sso/login.js")" '"enabled":true'
+expect_contains "login script uses the configured button text" "$(curl -s "$JF/sso/login.js")" "Sign in"
+
+if [ -n "$FT_ZIP" ] && [ -f "$FT_ZIP" ]; then
+  expect_eq "File Transformation is detected" "true" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.fileTransformationDetected')"
+  expect_eq "the injection is registered" "true" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.loginButtonRegistered')"
+  INDEX_WITH_BUTTON=$(curl -s "$JF/web/index.html")
+  expect_contains "index.html loads the login script" "$INDEX_WITH_BUTTON" "/sso/login.js"
+  expect_eq "the login script tag is added once" "1" \
+    "$(printf '%s' "$INDEX_WITH_BUTTON" | grep -o "/sso/login.js" | wc -l | tr -d ' ')"
+  TAG_OFFSET=$(grep -bo "/sso/login.js" <<<"$INDEX_WITH_BUTTON" | head -1 | cut -d: -f1)
+  BODY_OFFSET=$(grep -bo "</body>" <<<"$INDEX_WITH_BUTTON" | tail -1 | cut -d: -f1)
+  if [ -n "$TAG_OFFSET" ] && [ -n "$BODY_OFFSET" ] && [ "$TAG_OFFSET" -lt "$BODY_OFFSET" ]; then
+    record "the login script tag is before the body end" ok
+  else
+    record "the login script tag is before the body end" fail "tag=$TAG_OFFSET body=$BODY_OFFSET"
+  fi
+else
+  expect_eq "File Transformation is reported absent" "false" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.fileTransformationDetected')"
+  expect_eq "nothing is registered without File Transformation" "false" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.loginButtonRegistered')"
+  expect_not_contains "index.html stays untouched without File Transformation" \
+    "$(curl -s "$JF/web/index.html")" "/sso/login.js"
+  expect_contains "saving warns that File Transformation is missing" \
+    "$(printf '%s' "$ENABLE_RESULT" | jq -r '.warnings | join(" ")')" "File Transformation"
+fi
+
+# Turning the setting off removes the script again.
+DISABLE_BODY=$(printf '%s' "$DEFAULT_BODY" | jq '.showLoginButton = false')
+curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$DISABLE_BODY" >/dev/null
+expect_eq "login button setting is off again" "false" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.showLoginButton')"
+expect_not_contains "turning the login button off removes the tag" \
+  "$(curl -s "$JF/web/index.html")" "/sso/login.js"
 
 # Switching to trust-username is refused unless the administrator typed the
 # acknowledgement (the page only sets the flag after "I understand" is typed).
@@ -789,6 +855,36 @@ expect_eq "TV sees the request as authenticated" "true" "$(printf '%s' "$QC_STAT
 QC_AUTH=$(curl -s -X POST "$JF/Users/AuthenticateWithQuickConnect" -H 'Content-Type: application/json' -d "{\"Secret\":\"$QC_SECRET\"}")
 expect_eq "TV gets the linked user" "alice" "$(printf '%s' "$QC_AUTH" | jq -r '.User.Name // empty')"
 
+# ------------------------------------------------- link URL code pre-fill
+
+# The app hand-off opens /sso/link?code=NNNNNN. The URL only pre-fills the
+# field: the server never approves anything from a GET, and the confirmation
+# submit plus CSRF token are still required.
+QC2=$(curl -s -X POST "$JF/QuickConnect/Initiate" \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: MediaBrowser Client="E2E TV", Device="Living Room TV", DeviceId="e2e-tv-2", Version="1.0"')
+QC2_CODE=$(printf '%s' "$QC2" | jq -r '.Code // empty')
+QC2_SECRET=$(printf '%s' "$QC2" | jq -r '.Secret // empty')
+PREFILL_SIGNIN_PAGE=$(curl -s "$JF/sso/link?code=$QC2_CODE")
+expect_contains "link URL carries the code through sign-in" \
+  "$PREFILL_SIGNIN_PAGE" "returnUrl=%2Fsso%2Flink%3Fcode%3D$QC2_CODE"
+expect_eq "opening the link URL approves nothing" "false" \
+  "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
+
+PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=$QC2_CODE")
+expect_contains "signed-in link page pre-fills the code" "$PREFILL" "value=\"$QC2_CODE\""
+expect_contains "the pre-filled code is looked up on load" "$PREFILL" "if (initialCode) {"
+BAD_CODE_PAGE=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+expect_not_contains "an invalid code is not echoed" "$BAD_CODE_PAGE" "alert(1)"
+expect_contains "an invalid code leaves the field empty" "$BAD_CODE_PAGE" "const initialCode = \"\";"
+PREFILL_CSRF=$(printf '%s' "$PREFILL" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)
+PREFILL_RESULT=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link" \
+  --data-urlencode "code=$QC2_CODE" --data-urlencode "csrf=$PREFILL_CSRF")
+expect_contains "a pre-filled code is approved only after the confirmation submit" \
+  "$PREFILL_RESULT" "now signed in as alice"
+expect_eq "the pre-filled code is authenticated after the submit" "true" \
+  "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
+
 # Link page without a session.
 NO_SESSION=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" --data-urlencode "code=123456" --data-urlencode "csrf=x")
 expect_eq "link without sign-in is refused" "401" "$NO_SESSION"
@@ -839,6 +935,13 @@ expect_eq "audit records a pending request" "true" "$(printf '%s' "$AUDIT" | jq 
 expect_eq "audit records an approval" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "approval-approved")] | length > 0')"
 expect_eq "audit records a rejection" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "approval-rejected")] | length > 0')"
 expect_eq "audit records a direct link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "link-added")] | length > 0')"
+
+# Leave the throwaway stack with the login-page button enabled so browser.js
+# can exercise the app-shell hand-off (it needs File Transformation installed).
+FINAL_BODY=$(printf '%s' "$DEFAULT_BODY" | jq '.showLoginButton = true | .firstSignInMode = "trust-username" | .confirmUnsafeFirstSignIn = true')
+curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$FINAL_BODY" >/dev/null
+expect_eq "the stack is left with the login button enabled" "true" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.showLoginButton')"
 
 # ---------------------------------------------------------------- summary
 

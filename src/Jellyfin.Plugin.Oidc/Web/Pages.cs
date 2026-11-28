@@ -244,11 +244,298 @@ public static class Pages
     }
 
     /// <summary>
+    /// The script served at <c>/sso/login.js</c>. It adds the sign-in button to
+    /// the web client's login page. In a browser the button navigates to
+    /// <c>/sso/start</c>; in an app shell it starts a Quick Connect request for
+    /// the app's own device, opens the system browser at
+    /// <c>/sso/link?code=…</c>, and finishes the app's sign-in when the browser
+    /// approves the code.
+    /// </summary>
+    /// <param name="buttonText">Configured button text.</param>
+    /// <param name="enabled">Whether the administrator enabled the button.</param>
+    /// <param name="linkBase">Public base URL (empty to use the page's origin).</param>
+    /// <returns>JavaScript.</returns>
+    public static string LoginScript(string buttonText, bool enabled, string linkBase)
+    {
+        const string template = """
+            /* Jellyfin OIDC sign-in button. Served by the OIDC plugin; no secrets are embedded. */
+            (function () {
+              "use strict";
+
+              var settings = %%SETTINGS%%;
+              if (!settings || settings.enabled !== true) {
+                return;
+              }
+
+              var POLL_MS = 5000;
+              var MAX_WAIT_MS = 10 * 60 * 1000;
+              var state = { busy: false, cancelled: false, secret: null, timer: null, status: null };
+
+              function isAppShell() {
+                var shell = window.NativeShell;
+                if (shell) {
+                  if (typeof shell.openUrl === "function") return true;
+                  if (shell.AppHost) return true;
+                }
+                if (window.NativeInterface && typeof window.NativeInterface.openUrl === "function") return true;
+                if (window.jmpInfo) return true;
+                var ua = navigator.userAgent || "";
+                return /(^|[^A-Za-z])Jellyfin([\/ ]|$)/i.test(ua) || /Jellyfin(Android|Mobile|Desktop)/i.test(ua);
+              }
+
+              function apiClient() {
+                return window.ApiClient || null;
+              }
+
+              function startUrl() {
+                return settings.startUrl || "/sso/start";
+              }
+
+              function linkUrl(code) {
+                var base = typeof settings.linkBase === "string" ? settings.linkBase : "";
+                if (!/^https?:\/\//i.test(base)) {
+                  base = window.location && window.location.origin ? window.location.origin : "";
+                }
+                base = base.replace(/\/+$/, "");
+                return base + "/sso/link?code=" + encodeURIComponent(code);
+              }
+
+              function openExternal(url) {
+                var shell = window.NativeShell;
+                if (shell && typeof shell.openUrl === "function") {
+                  shell.openUrl(url);
+                  return;
+                }
+                window.open(url, "_blank", "noopener");
+              }
+
+              function setStatus(text) {
+                if (!state.status) return;
+                state.status.hidden = false;
+                state.status.textContent = text || "";
+              }
+
+              function clearStatus() {
+                if (!state.status) return;
+                state.status.hidden = true;
+                state.status.textContent = "";
+              }
+
+              function showWaiting(code) {
+                if (!state.status) return;
+                state.status.hidden = false;
+                state.status.textContent = "";
+
+                var line = document.createElement("div");
+                line.textContent = "Finish signing in in your browser…";
+                var codeLine = document.createElement("div");
+                codeLine.style.fontSize = "1.7rem";
+                codeLine.style.fontWeight = "700";
+                codeLine.style.letterSpacing = ".35rem";
+                codeLine.style.margin = ".4rem 0";
+                codeLine.textContent = code;
+                var cancel = document.createElement("button");
+                cancel.type = "button";
+                cancel.className = "emby-button raised cancel block";
+                cancel.textContent = "Cancel";
+                cancel.addEventListener("click", cancelFlow);
+
+                state.status.appendChild(line);
+                state.status.appendChild(codeLine);
+                state.status.appendChild(cancel);
+              }
+
+              function setBusy(busy) {
+                var button = document.getElementById("oidc-login-button");
+                if (button) button.disabled = busy;
+              }
+
+              function stopPolling() {
+                if (state.timer !== null) {
+                  window.clearInterval(state.timer);
+                  state.timer = null;
+                }
+              }
+
+              function cancelFlow() {
+                state.cancelled = true;
+                state.secret = null;
+                stopPolling();
+                state.busy = false;
+                setBusy(false);
+                clearStatus();
+              }
+
+              function storeCredentials(result) {
+                var credentials = null;
+                try {
+                  credentials = JSON.parse(localStorage.getItem("jellyfin_credentials") || "null");
+                } catch (e) {
+                  credentials = null;
+                }
+                var server = credentials && credentials.Servers && credentials.Servers[0];
+                if (server) {
+                  server.AccessToken = result.AccessToken;
+                  server.UserId = result.User.Id;
+                  if (!server.Id && result.ServerId) server.Id = result.ServerId;
+                  localStorage.setItem("jellyfin_credentials", JSON.stringify(credentials));
+                }
+                var serverId = (result.User && result.User.ServerId) || (server && server.Id) || result.ServerId;
+                if (serverId) {
+                  var entry = {};
+                  for (var key in result.User) {
+                    if (Object.prototype.hasOwnProperty.call(result.User, key)) entry[key] = result.User[key];
+                  }
+                  entry.EnableAutoLogin = true;
+                  localStorage.setItem("user-" + result.User.Id + "-" + serverId, JSON.stringify(entry));
+                }
+                localStorage.setItem("enableAutoLogin", "true");
+              }
+
+              function finish(api) {
+                setStatus("Finishing sign-in…");
+                api.quickConnect(state.secret).then(function (result) {
+                  state.secret = null;
+                  if (!result || !result.User || !result.AccessToken) throw new Error("no session");
+                  try { storeCredentials(result); } catch (e) { /* the ApiClient already stored it */ }
+                  if (window.Dashboard && typeof window.Dashboard.onServerChanged === "function") {
+                    try { window.Dashboard.onServerChanged(result.User.Id, result.AccessToken, api); } catch (e) { }
+                  }
+                  window.location.replace("/web/index.html");
+                }).catch(function () {
+                  state.busy = false;
+                  setBusy(false);
+                  setStatus("The sign-in did not complete. Try again.");
+                });
+              }
+
+              function poll(api) {
+                stopPolling();
+                var deadline = Date.now() + MAX_WAIT_MS;
+                state.timer = window.setInterval(function () {
+                  if (!state.secret || state.cancelled) return;
+                  if (Date.now() > deadline) {
+                    stopPolling();
+                    state.busy = false;
+                    setBusy(false);
+                    setStatus("That sign-in expired. Try again.");
+                    return;
+                  }
+                  api.getJSON(api.getUrl("/QuickConnect/Connect?Secret=" + encodeURIComponent(state.secret)))
+                    .then(function (result) {
+                      if (state.cancelled) return;
+                      if (result && result.Authenticated === true) {
+                        stopPolling();
+                        finish(api);
+                      }
+                    })
+                    .catch(function () {
+                      if (state.cancelled) return;
+                      stopPolling();
+                      state.secret = null;
+                      state.busy = false;
+                      setBusy(false);
+                      setStatus("That code expired or was cancelled. Try again.");
+                    });
+                }, POLL_MS);
+              }
+
+              function onClick() {
+                if (state.busy) return;
+
+                if (!isAppShell()) {
+                  window.location.assign(startUrl());
+                  return;
+                }
+
+                var api = apiClient();
+                if (!api || typeof api.ajax !== "function" || typeof api.getUrl !== "function") {
+                  window.location.assign(startUrl());
+                  return;
+                }
+
+                state.busy = true;
+                state.cancelled = false;
+                setBusy(true);
+                setStatus("Contacting Jellyfin…");
+
+                api.ajax({ type: "POST", url: api.getUrl("/QuickConnect/Initiate") }, true)
+                  .then(function (response) { return response.json(); })
+                  .then(function (data) {
+                    var code = data && data.Code !== undefined ? String(data.Code) : "";
+                    if (!data || !data.Secret || !/^[0-9]{6}$/.test(code)) {
+                      throw new Error("malformed response");
+                    }
+                    state.secret = String(data.Secret);
+                    showWaiting(code);
+                    openExternal(linkUrl(code));
+                    poll(api);
+                  })
+                  .catch(function () {
+                    state.busy = false;
+                    setBusy(false);
+                    setStatus("Could not start signing in. Try again.");
+                  });
+              }
+
+              function ensureButton() {
+                if (!document.body) return;
+                var host = document.querySelector("#loginPage .readOnlyContent")
+                  || document.querySelector(".readOnlyContent");
+                if (!host) return;
+                if (document.getElementById("oidc-login-button")) return;
+
+                var wrap = document.createElement("div");
+                wrap.className = "oidc-login-button-container";
+                wrap.style.marginTop = "1em";
+
+                var button = document.createElement("button");
+                button.type = "button";
+                button.id = "oidc-login-button";
+                button.className = "emby-button raised block";
+                button.style.width = "100%";
+                button.textContent = settings.buttonText || "Sign in";
+                button.addEventListener("click", onClick);
+
+                state.status = document.createElement("div");
+                state.status.id = "oidc-login-status";
+                state.status.className = "fieldDescription";
+                state.status.hidden = true;
+
+                wrap.appendChild(button);
+                wrap.appendChild(state.status);
+                host.insertBefore(wrap, host.firstChild);
+              }
+
+              if (document.readyState === "loading") {
+                document.addEventListener("DOMContentLoaded", ensureButton);
+              } else {
+                ensureButton();
+              }
+              if (document.body) {
+                new MutationObserver(ensureButton).observe(document.body, { childList: true, subtree: true });
+              }
+            })();
+            """;
+
+        var settings = JsonSerializer.Serialize(new
+        {
+            enabled,
+            buttonText = string.IsNullOrWhiteSpace(buttonText) ? "Sign in" : buttonText,
+            linkBase = linkBase ?? string.Empty,
+            startUrl = "/sso/start",
+        }, ScriptJson);
+
+        return template.Replace("%%SETTINGS%%", settings, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// The TV-link page when nobody is signed in.
     /// </summary>
     /// <param name="buttonText">Configured button text.</param>
+    /// <param name="code">Optional six-digit code to carry through sign-in.</param>
     /// <returns>HTML.</returns>
-    public static string LinkSignIn(string buttonText)
+    public static string LinkSignIn(string buttonText, string? code = null)
     {
         const string template = """
             <!doctype html>
@@ -263,7 +550,14 @@ public static class Pages
             </main></body></html>
             """;
 
-        var start = "/sso/start?returnUrl=" + Uri.EscapeDataString("/sso/link");
+        var returnUrl = "/sso/link";
+        var safeCode = QuickConnectCode.Normalize(code);
+        if (safeCode is not null)
+        {
+            returnUrl += "?code=" + safeCode;
+        }
+
+        var start = "/sso/start?returnUrl=" + Uri.EscapeDataString(returnUrl);
         return template
             .Replace("%%STYLE%%", SharedStyle, StringComparison.Ordinal)
             .Replace("%%START%%", Encode(start), StringComparison.Ordinal)
@@ -275,8 +569,9 @@ public static class Pages
     /// </summary>
     /// <param name="session">The signed-in session.</param>
     /// <param name="csrfToken">CSRF token bound to the session.</param>
+    /// <param name="code">Optional six-digit code to pre-fill.</param>
     /// <returns>HTML.</returns>
-    public static string LinkForm(LinkSession session, string csrfToken)
+    public static string LinkForm(LinkSession session, string csrfToken, string? code = null)
     {
         ArgumentNullException.ThrowIfNull(session);
 
@@ -292,7 +587,7 @@ public static class Pages
             <form id="link-form" method="post" action="/sso/link" autocomplete="off">
             <input type="hidden" name="csrf" value="%%CSRF%%">
             <input id="code" class="code-input" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
-                   placeholder="000000" autocomplete="one-time-code" aria-label="6-digit code" autofocus required>
+                   placeholder="000000" autocomplete="one-time-code" aria-label="6-digit code" autofocus required value="%%CODE%%">
             <div id="lookup" class="notice info" hidden></div>
             <div id="lookup-error" class="notice bad" hidden></div>
             <div id="confirm" hidden>
@@ -316,6 +611,7 @@ public static class Pages
             const confirm = document.getElementById('confirm');
             const submitRow = document.getElementById('submit-row');
             const deviceEl = document.getElementById('device');
+            const initialCode = %%INITIAL%%;
             let lastLookedUp = null;
             let timer = null;
 
@@ -381,13 +677,23 @@ public static class Pages
                     lookupError.textContent = 'Enter the 6-digit code shown on the TV.';
                 }
             });
+
+            // A code from /sso/link?code=… only pre-fills the field. It is
+            // looked up (read-only) and still needs the confirmation click.
+            if (initialCode) {
+                input.value = initialCode;
+                doLookup();
+            }
             </script></body></html>
             """;
 
+        var safeCode = QuickConnectCode.Normalize(code) ?? string.Empty;
         return template
             .Replace("%%STYLE%%", SharedStyle, StringComparison.Ordinal)
             .Replace("%%USERNAME%%", Encode(session.Username), StringComparison.Ordinal)
-            .Replace("%%CSRF%%", Encode(csrfToken), StringComparison.Ordinal);
+            .Replace("%%CSRF%%", Encode(csrfToken), StringComparison.Ordinal)
+            .Replace("%%CODE%%", Encode(safeCode), StringComparison.Ordinal)
+            .Replace("%%INITIAL%%", ScriptString(safeCode), StringComparison.Ordinal);
     }
 
     /// <summary>

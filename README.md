@@ -62,7 +62,8 @@ The redirect URI to register at your provider is:
 | Groups claim | `groups` | Array, repeated claim, or JSON-encoded array. |
 | Allowed groups | empty | **Empty refuses everybody**, it does not mean "everyone". |
 | Admin groups | empty | Members are granted the administrator flag. Nobody is ever demoted. |
-| Login button text | `Sign in with single sign-on` | Used in the documented link snippet and the TV page. |
+| Login button text | `Sign in with single sign-on` | Used in the injected button, the link snippet and the TV page. |
+| Show the sign-in button on the login page | off | Injects one button into the web client's login page. Works in a browser and in app shells. Needs File Transformation (or a one-line manual injection). See [Login button](#login-button). |
 | First sign-in | **admin approval** | What happens when an identity has no stored link. See [Account binding](#account-binding). |
 | Allow creating new users | off | When off, unknown usernames are refused and logged. |
 | Require verified email | on | A missing or `false` `email_verified` claim refuses the sign-in. |
@@ -163,14 +164,61 @@ than a name. Admin approval keeps even the first sign-in from trusting a name.
 
 ## Login button
 
-Add this to **Dashboard → General → Branding → Login disclaimer** (adjust the text):
+### The button that works in the apps
+
+Turn on **Show the sign-in button on the login page** (off by default). One button is added above the normal
+login buttons:
+
+* **In a browser** it navigates to `/sso/start`, the same flow as before.
+* **Inside an app shell** (the official Jellyfin Android app, and any shell that exposes
+  `window.NativeShell.openUrl` / `window.NativeInterface.openUrl`) the button does a Quick Connect hand-off:
+  1. it calls `POST /QuickConnect/Initiate` with the web client's own client/device headers, so the session
+     that comes out belongs to that app;
+  2. it opens the system browser at `<public base URL>/sso/link?code=NNNNNN` and shows
+     *Finish signing in in your browser…* with the code and a **Cancel** button;
+  3. it polls `/QuickConnect/Connect`; when the browser approves the code it calls
+     `/Users/AuthenticateWithQuickConnect` through the stock `ApiClient.quickConnect`, so credentials are
+     stored exactly like a normal Quick Connect sign-in;
+  4. the page reloads into the signed-in app.
+
+The Quick Connect **secret never leaves the page**; only the 6-digit code is put in the browser URL. The
+browser page still needs the plugin's session cookie, the CSRF token, the *Sign in \<device\> as \<user\>?*
+confirmation and is rate-limited: opening a URL with `?code=` only pre-fills the field and looks the device up.
+Nothing is approved without the confirmation click.
+
+### How the button gets onto the page
+
+The plugin serves a small script at `/sso/login.js` and injects one tag into `index.html`:
+
+```html
+<script src="/sso/login.js" defer></script>
+```
+
+If the [File Transformation](https://github.com/IAmParadox27/jellyfin-plugin-file-transformation) plugin
+(3.0.x, the supported plugin API) is installed, the OIDC plugin registers the transformation itself at startup
+and removes it again when the setting is turned off. Nothing is written to the web client's files.
+
+If File Transformation is not installed, the page is served unchanged and the setting's status line says so.
+Either install File Transformation (then restart Jellyfin), or add the tag above to
+`<jellyfin>/jellyfin-web/index.html` just before `</body>` once, by hand. The script does nothing unless the
+setting is on, and it only adds a button on the login page.
+
+### Why not the Login disclaimer?
+
+**Dashboard → General → Branding → Login disclaimer** renders its HTML through a sanitizer: `<script>` and
+event-handler attributes are stripped. It also marks every link as `target="_blank"`, and the official app
+shells do not follow that link (no request leaves the app). So a Login disclaimer link still works in a
+browser, but never in the apps. The injected button is the supported way to cover both. If you only need
+browsers, this still works:
 
 ```html
 <p><a href="/sso/start">Sign in with single sign-on</a></p>
 ```
 
-There is no automatic injection and no JavaScript on the login page; the normal username/password form is
-untouched.
+### Linking from an app
+
+`/sso/link?code=NNNNNN` pre-fills the code. If the browser is not signed in yet, the code is carried through
+the provider sign-in and the field is filled when you come back. The usual confirmation still appears.
 
 ## Linking a TV
 
@@ -216,6 +264,10 @@ plain-HTTP test servers.
 * Quick Connect device names are read from Jellyfin's pending request via a guarded reflection lookup of
   the internal code map, because `IQuickConnect` only exposes lookup by secret. If that ever changes the
   page still works, it just says "this device".
+* The login-page button treats a page as an app shell when `window.NativeShell.openUrl`,
+  `window.NativeInterface.openUrl`, `window.jmpInfo` or a Jellyfin app user agent is present. Shells without
+  any of those fall back to the normal `/sso/start` navigation. The injected button was verified in Chromium
+  with a stubbed NativeShell, not on a physical phone; see the notes for the device test.
 * New accounts created by the plugin get Jellyfin's default policy. Grant library access in the dashboard
   like any other new user.
 

@@ -46,6 +46,18 @@ const problems = [];
   console.log('trust confirmation field visible:', trustConfirmVisible);
   if (!trustConfirmVisible) problems.push('the trust-username confirmation field was not shown');
 
+  const showLoginButton = await page.isChecked('#showLoginButton');
+  console.log('login-page button setting:', showLoginButton);
+  if (!showLoginButton) problems.push('the login-page button setting did not load as on');
+  const loginButtonStatus = await page.locator('#login-button-status').innerText();
+  console.log('login-page button status:', loginButtonStatus);
+  if (!/File Transformation detected/.test(loginButtonStatus)) {
+    problems.push('the login-page button status did not report File Transformation');
+  }
+  const scriptSnippet = await page.locator('#script-snippet').innerText();
+  console.log('manual script snippet:', scriptSnippet);
+  if (!scriptSnippet.includes('/sso/login.js')) problems.push('the manual script tag snippet was not shown');
+
   await page.waitForSelector('#pending-body tr', { timeout: 15000 });
   const pendingRows = await page.locator('#pending-body tr').count();
   const pendingText = await page.locator('#pending-body').innerText();
