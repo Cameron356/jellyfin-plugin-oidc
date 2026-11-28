@@ -77,4 +77,67 @@ public class LinkPageCodeTests
         Assert.Contains("Yes, sign in", html);
         Assert.Contains("/sso/link/lookup", html);
     }
+
+    [Fact]
+    public void Link_form_from_a_url_marks_the_code_and_shows_the_warning()
+    {
+        var html = Pages.LinkForm(
+            Session(),
+            "csrf-token",
+            "123456",
+            codeFromUrl: true,
+            buttonText: "Sign in with Pocket ID");
+
+        Assert.Contains("let codeFromUrl = true;", html);
+        Assert.Contains("id=\"url-warning\"", html);
+        Assert.Contains(
+            "Only continue if you just tapped Sign in with Pocket ID in your own Jellyfin app. "
+            + "If someone sent you this link, stop.",
+            html);
+        Assert.Contains("id=\"device-detail\"", html);
+        Assert.Contains("id=\"request-age\"", html);
+    }
+
+    [Fact]
+    public void Link_form_does_not_mark_a_typed_code_as_from_a_url()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", null, codeFromUrl: false, buttonText: "Sign in");
+
+        Assert.Contains("let codeFromUrl = false;", html);
+        Assert.Contains("urlWarning.hidden = !codeFromUrl;", html);
+    }
+
+    [Fact]
+    public void Link_form_does_not_trust_a_url_flag_without_a_code()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", null, codeFromUrl: true);
+
+        Assert.Contains("let codeFromUrl = false;", html);
+        Assert.Contains("const initialCode = \"\";", html);
+    }
+
+    [Fact]
+    public void Link_form_escapes_the_button_text_in_the_link_warning()
+    {
+        var html = Pages.LinkForm(
+            Session(),
+            "csrf-token",
+            "123456",
+            codeFromUrl: true,
+            buttonText: "<script>alert(1)</script>");
+
+        Assert.DoesNotContain("<script>alert(1)</script>", html);
+        Assert.Contains("&lt;script&gt;alert(1)&lt;/script&gt;", html);
+    }
+
+    [Fact]
+    public void Link_form_confirmation_shows_the_age_and_device_lines()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
+
+        Assert.Contains("deviceDetailEl.textContent", html);
+        Assert.Contains("ageEl.textContent = data.ageText", html);
+        Assert.Contains("'Device: '", html);
+        Assert.Contains("' · App: '", html);
+    }
 }

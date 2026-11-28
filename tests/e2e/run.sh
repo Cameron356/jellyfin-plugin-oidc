@@ -839,6 +839,12 @@ LINK_CSRF=$(printf '%s' "$LINK_PAGE" | sed -n 's/.*name="csrf" value="\([^"]*\)"
 LOOKUP=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link/lookup" -H 'Content-Type: application/json' -d "{\"code\":\"$QC_CODE\"}")
 expect_eq "link page finds the waiting TV" "true" "$(printf '%s' "$LOOKUP" | jq -r '.found')"
 expect_contains "link page names the TV" "$(printf '%s' "$LOOKUP" | jq -r '.device')" "Living Room TV"
+expect_eq "link lookup reports the request age" "true" \
+  "$(printf '%s' "$LOOKUP" | jq -r '(.ageSeconds | type) == "number" and .ageSeconds >= 0')"
+expect_contains "link lookup formats the request age" \
+  "$(printf '%s' "$LOOKUP" | jq -r '.ageText')" "Requested"
+expect_eq "link lookup returns the device name and app" "true" \
+  "$(printf '%s' "$LOOKUP" | jq -r '.deviceName == "Living Room TV" and .appName == "E2E TV"')"
 
 BAD_CSRF=$(curl -s -b "$LINK_JAR" -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" \
   --data-urlencode "code=$QC_CODE" --data-urlencode "csrf=wrong")
@@ -848,6 +854,7 @@ LINK_RESULT=$(curl -s -b "$LINK_JAR" -o "$WORKDIR/http/link-result.html" -w '%{h
   --data-urlencode "code=$QC_CODE" --data-urlencode "csrf=$LINK_CSRF")
 expect_eq "TV link succeeds" "200" "$LINK_RESULT"
 expect_contains "TV link result page" "$(cat "$WORKDIR/http/link-result.html")" "now signed in as alice"
+expect_contains "a typed link page is not marked as from a URL" "$LINK_PAGE" "let codeFromUrl = false;"
 
 QC_STATE=$(curl -s "$JF/QuickConnect/Connect?secret=$QC_SECRET")
 expect_eq "TV sees the request as authenticated" "true" "$(printf '%s' "$QC_STATE" | jq -r '.Authenticated')"
@@ -868,15 +875,26 @@ QC2_SECRET=$(printf '%s' "$QC2" | jq -r '.Secret // empty')
 PREFILL_SIGNIN_PAGE=$(curl -s "$JF/sso/link?code=$QC2_CODE")
 expect_contains "link URL carries the code through sign-in" \
   "$PREFILL_SIGNIN_PAGE" "returnUrl=%2Fsso%2Flink%3Fcode%3D$QC2_CODE"
+UNKNOWN_SIGNIN_PAGE=$(curl -s "$JF/sso/link?code=000001")
+expect_contains "the unsigned page carries a code without checking whether it exists" \
+  "$UNKNOWN_SIGNIN_PAGE" "returnUrl=%2Fsso%2Flink%3Fcode%3D000001"
 expect_eq "opening the link URL approves nothing" "false" \
   "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
 
 PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=$QC2_CODE")
 expect_contains "signed-in link page pre-fills the code" "$PREFILL" "value=\"$QC2_CODE\""
 expect_contains "the pre-filled code is looked up on load" "$PREFILL" "if (initialCode) {"
+expect_contains "a URL-supplied code is marked as from a link" "$PREFILL" "let codeFromUrl = true;"
+expect_contains "a URL-supplied code shows the link warning" \
+  "$PREFILL" "If someone sent you this link, stop."
+expect_contains "the link warning names the sign-in action" \
+  "$PREFILL" "Only continue if you just tapped"
 BAD_CODE_PAGE=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
 expect_not_contains "an invalid code is not echoed" "$BAD_CODE_PAGE" "alert(1)"
 expect_contains "an invalid code leaves the field empty" "$BAD_CODE_PAGE" "const initialCode = \"\";"
+UNKNOWN_PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=000001")
+expect_contains "an unknown URL code is not pre-filled" "$UNKNOWN_PREFILL" "const initialCode = \"\";"
+expect_contains "an unknown URL code is not marked from a link" "$UNKNOWN_PREFILL" "let codeFromUrl = false;"
 PREFILL_CSRF=$(printf '%s' "$PREFILL" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)
 PREFILL_RESULT=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link" \
   --data-urlencode "code=$QC2_CODE" --data-urlencode "csrf=$PREFILL_CSRF")
@@ -884,6 +902,10 @@ expect_contains "a pre-filled code is approved only after the confirmation submi
   "$PREFILL_RESULT" "now signed in as alice"
 expect_eq "the pre-filled code is authenticated after the submit" "true" \
   "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
+USED_PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=$QC2_CODE")
+expect_contains "an already-approved URL code is not pre-filled" "$USED_PREFILL" "const initialCode = \"\";"
+expect_contains "an already-approved URL code is not marked from a link" \
+  "$USED_PREFILL" "let codeFromUrl = false;"
 
 # Link page without a session.
 NO_SESSION=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" --data-urlencode "code=123456" --data-urlencode "csrf=x")

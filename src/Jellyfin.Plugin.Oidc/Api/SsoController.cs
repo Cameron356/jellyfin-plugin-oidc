@@ -417,12 +417,47 @@ public class SsoController : ControllerBase
         var configuration = Configuration!;
         var buttonText = string.IsNullOrWhiteSpace(configuration.ButtonText) ? "Sign in" : configuration.ButtonText;
         var safeCode = QuickConnectCode.Normalize(code);
+
+        // The freshness check runs only when the signed-in form is rendered,
+        // i.e. when a code could actually be shown. The unsigned sign-in page
+        // carries any syntactically valid code through the provider but never
+        // displays it, so an anonymous request cannot use this page to learn
+        // whether a code exists: that would be an enumeration oracle for the
+        // same one-click phishing vector this gate defends against.
         if (!TryGetSession(out var session))
         {
             return Html(StatusCodes.Status200OK, Pages.LinkSignIn(buttonText, safeCode));
         }
 
-        return Html(StatusCodes.Status200OK, Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session), safeCode));
+        // A code from ?code= is convenient for the app hand-off, but a link is
+        // also what a phisher sends. Only pre-fill while the Quick Connect
+        // request is young and still waiting; an old, unknown or already
+        // approved code is dropped and the user has to type the code from the
+        // device's screen. The age is checked again here, after a possible
+        // OIDC round trip, so a slow sign-in also fails closed.
+        var codeFromUrl = false;
+        if (safeCode is not null)
+        {
+            var fresh = QuickConnectInspector.TryGetPendingRequest(_quickConnect, safeCode, out var pending)
+                && pending is not null
+                && !pending.Authenticated
+                && QuickConnectInspector.IsFresh(
+                    pending.DateAdded,
+                    DateTime.UtcNow,
+                    QuickConnectInspector.UrlCodeMaxAge);
+            if (fresh)
+            {
+                codeFromUrl = true;
+            }
+            else
+            {
+                safeCode = null;
+            }
+        }
+
+        return Html(
+            StatusCodes.Status200OK,
+            Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session), safeCode, codeFromUrl, buttonText));
     }
 
     /// <summary>
@@ -467,11 +502,15 @@ public class SsoController : ControllerBase
             return new JsonResult(new { found = false, message = "That code was not found or has expired. Check the TV and try again." });
         }
 
+        var (ageSeconds, ageText) = QuickConnectInspector.DescribeAge(pending.DateAdded, DateTime.UtcNow);
         return new JsonResult(new
         {
             found = true,
             device = QuickConnectInspector.DescribeDevice(pending),
-            app = pending.AppName,
+            deviceName = QuickConnectInspector.DescribeDeviceName(pending),
+            appName = QuickConnectInspector.DescribeAppName(pending),
+            ageSeconds,
+            ageText,
             alreadyAuthorized = pending.Authenticated,
         });
     }

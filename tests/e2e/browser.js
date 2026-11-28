@@ -21,7 +21,8 @@
 //    Android app injects), taps the injected login-page button, follows the
 //    captured /sso/link?code= URL in a second browser, completes the provider
 //    sign-in and approves the code, and checks that the first page (the "app")
-//    ends up signed in as alice.
+//    ends up signed in as alice. Also checks the URL-code warning, the request
+//    age, and that unknown/already-approved codes are not pre-filled.
 
 const { chromium } = require('playwright-core');
 
@@ -76,9 +77,20 @@ async function browserFlowTest(browser, problems) {
   console.log('link page:', signedInText.replace(/\n/g, ' '));
   await linkPage.fill('#code', quickConnect.Code);
   await linkPage.waitForSelector('#confirm:not([hidden])', { timeout: 15000 });
-  const confirmText = (await linkPage.locator('#confirm p').innerText()).trim();
+  const confirmText = (await linkPage.locator('#confirm p').first().innerText()).trim();
   console.log('confirm:', confirmText.replace(/\n/g, ' '));
   if (!confirmText.includes('Living Room TV')) problems.push('confirm did not name the TV');
+
+  const typedWarning = await linkPage.locator('#url-warning').isVisible();
+  if (typedWarning) problems.push('a typed code showed the link warning');
+  const typedAge = (await linkPage.locator('#request-age').innerText()).trim();
+  console.log('typed code age:', typedAge);
+  if (!/^Requested /.test(typedAge)) problems.push('the typed code confirm did not show the request age');
+  const typedDetail = (await linkPage.locator('#device-detail').innerText()).trim();
+  console.log('typed code device:', typedDetail);
+  if (!typedDetail.includes('Living Room TV') || !typedDetail.includes('E2E TV')) {
+    problems.push('the typed code confirm did not show the device and app');
+  }
 
   await linkPage.click('#approve');
   await linkPage.waitForLoadState('domcontentloaded');
@@ -202,8 +214,37 @@ async function appShellTest(browser, problems) {
   if (filled !== code) problems.push('the code was not carried through sign-in');
 
   await linkPage.waitForSelector('#confirm:not([hidden])', { timeout: 20000 });
-  const confirmText = (await linkPage.locator('#confirm p').innerText()).replace(/\n/g, ' ').trim();
+  const confirmText = (await linkPage.locator('#confirm p').first().innerText()).replace(/\n/g, ' ').trim();
   console.log('app link confirm:', confirmText);
+
+  const warningText = (await linkPage.locator('#url-warning').innerText()).replace(/\n/g, ' ').trim();
+  const warningVisible = await linkPage.locator('#url-warning').isVisible();
+  console.log('app link warning:', warningText);
+  if (!warningVisible) problems.push('the URL-supplied code did not show the link warning');
+  if (!/Only continue if you just tapped .+ in your own Jellyfin app\./.test(warningText)) {
+    problems.push('the link warning does not name the sign-in action');
+  }
+  if (!/If someone sent you this link, stop\./.test(warningText)) {
+    problems.push('the link warning is missing the stop instruction');
+  }
+  const warningAboveButton = await linkPage.evaluate(() => {
+    const warning = document.getElementById('url-warning');
+    const approve = document.getElementById('approve');
+    return !!(warning && approve
+      && (warning.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING));
+  });
+  if (!warningAboveButton) problems.push('the link warning is not above the Yes button');
+
+  const appAge = (await linkPage.locator('#request-age').innerText()).trim();
+  console.log('app link age:', appAge);
+  if (!/^Requested (just now|.+ ago)$/.test(appAge)) {
+    problems.push('the app confirm did not show the request age');
+  }
+  const appDetail = (await linkPage.locator('#device-detail').innerText()).trim();
+  console.log('app link device:', appDetail);
+  if (!appDetail.includes('Pixel Test') || !appDetail.includes('Jellyfin Mobile (Android)')) {
+    problems.push('the app confirm did not show the device and app');
+  }
 
   // Opening the URL (and the read-only lookup it runs) must not approve the
   // code; only the confirmation submit does.
@@ -223,6 +264,49 @@ async function appShellTest(browser, problems) {
   const resultText = (await linkPage.locator('main.card').innerText()).replace(/\n/g, ' | ');
   console.log('app link result:', resultText);
   if (!/is now signed in as alice/.test(resultText)) problems.push('the browser did not approve the app code');
+
+  // A URL code whose request is unknown is not pre-filled and does not reach
+  // the confirmation block. The user has to type the code from the device.
+  await linkPage.goto(BASE + '/sso/link?code=000001', { waitUntil: 'domcontentloaded' });
+  await linkPage.waitForSelector('#code', { timeout: 20000 });
+  const unknownFilled = await linkPage.inputValue('#code');
+  const unknownWarning = await linkPage.locator('#url-warning').isVisible();
+  const unknownConfirm = await linkPage.locator('#confirm').isVisible();
+  console.log('unknown URL code pre-filled:', JSON.stringify(unknownFilled));
+  if (unknownFilled !== '') problems.push('an unknown URL code was pre-filled');
+  if (unknownWarning) problems.push('an unknown URL code showed the link warning');
+  if (unknownConfirm) problems.push('an unknown URL code reached the confirmation');
+
+  // The code that was just approved is no longer a fresh request, so it is not
+  // pre-filled either (the same rule as a code older than three minutes).
+  await linkPage.goto(BASE + '/sso/link?code=' + encodeURIComponent(code), { waitUntil: 'domcontentloaded' });
+  await linkPage.waitForSelector('#code', { timeout: 20000 });
+  const usedFilled = await linkPage.inputValue('#code');
+  console.log('approved URL code pre-filled:', JSON.stringify(usedFilled));
+  if (usedFilled !== '') problems.push('an already-approved URL code was pre-filled');
+
+  // A URL code older than three minutes must not be pre-filled either. Create
+  // a real request and let it cross the limit; Quick Connect keeps it for ten
+  // minutes, so it is still a valid code when the page is opened.
+  const oldResponse = await browserContext.request.post(BASE + '/QuickConnect/Initiate', {
+    headers: {
+      Authorization: 'MediaBrowser Client="E2E Ageing", Device="Old Request", DeviceId="e2e-old-request", Version="1.0"',
+    },
+  });
+  const oldRequest = await oldResponse.json().catch(() => null);
+  if (!oldRequest || !/^[0-9]{6}$/.test(String(oldRequest.Code || ''))) {
+    problems.push('could not create the ageing Quick Connect request');
+  } else {
+    console.log('waiting 185 seconds for the URL-code freshness limit…');
+    await new Promise((resolve) => setTimeout(resolve, 185000));
+    await linkPage.goto(BASE + '/sso/link?code=' + encodeURIComponent(oldRequest.Code), {
+      waitUntil: 'domcontentloaded',
+    });
+    await linkPage.waitForSelector('#code', { timeout: 20000 });
+    const oldFilled = await linkPage.inputValue('#code');
+    console.log('old URL code pre-filled:', JSON.stringify(oldFilled));
+    if (oldFilled !== '') problems.push('a URL code older than three minutes was pre-filled');
+  }
 
   // The app page polls /QuickConnect/Connect, calls
   // /Users/AuthenticateWithQuickConnect and reloads into the signed-in client.

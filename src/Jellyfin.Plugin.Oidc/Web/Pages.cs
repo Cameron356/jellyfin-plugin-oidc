@@ -570,10 +570,26 @@ public static class Pages
     /// <param name="session">The signed-in session.</param>
     /// <param name="csrfToken">CSRF token bound to the session.</param>
     /// <param name="code">Optional six-digit code to pre-fill.</param>
+    /// <param name="codeFromUrl">Whether the pre-filled code arrived in the URL.</param>
+    /// <param name="buttonText">Configured sign-in button text, used in the link warning.</param>
     /// <returns>HTML.</returns>
-    public static string LinkForm(LinkSession session, string csrfToken, string? code = null)
+    public static string LinkForm(
+        LinkSession session,
+        string csrfToken,
+        string? code = null,
+        bool codeFromUrl = false,
+        string? buttonText = null)
     {
         ArgumentNullException.ThrowIfNull(session);
+
+        var safeCode = QuickConnectCode.Normalize(code) ?? string.Empty;
+        var fromUrl = codeFromUrl && safeCode.Length > 0;
+        var signInLabel = string.IsNullOrWhiteSpace(buttonText)
+            ? "Sign in with single sign-on"
+            : buttonText.Trim();
+        var linkWarning =
+            "Only continue if you just tapped " + signInLabel + " in your own Jellyfin app. "
+            + "If someone sent you this link, stop.";
 
         const string template = """
             <!doctype html>
@@ -591,7 +607,12 @@ public static class Pages
             <div id="lookup" class="notice info" hidden></div>
             <div id="lookup-error" class="notice bad" hidden></div>
             <div id="confirm" hidden>
+                <div id="url-warning" class="notice bad" hidden>
+                    %%LINKWARNING%%
+                </div>
                 <p>Sign in <span id="device" class="device">this device</span> as <strong>%%USERNAME%%</strong>?</p>
+                <p id="device-detail" class="muted"></p>
+                <p id="request-age" class="muted"></p>
                 <div class="row">
                     <button type="button" id="cancel" class="button secondary">Cancel</button>
                     <button type="submit" id="approve" class="button">Yes, sign in</button>
@@ -611,7 +632,11 @@ public static class Pages
             const confirm = document.getElementById('confirm');
             const submitRow = document.getElementById('submit-row');
             const deviceEl = document.getElementById('device');
+            const deviceDetailEl = document.getElementById('device-detail');
+            const ageEl = document.getElementById('request-age');
+            const urlWarning = document.getElementById('url-warning');
             const initialCode = %%INITIAL%%;
+            let codeFromUrl = %%FROMURL%%;
             let lastLookedUp = null;
             let timer = null;
 
@@ -620,6 +645,7 @@ public static class Pages
                 submitRow.hidden = false;
                 lookup.hidden = true;
                 lookupError.hidden = true;
+                urlWarning.hidden = true;
                 lastLookedUp = null;
             }
 
@@ -648,6 +674,11 @@ public static class Pages
                     }
                     lookup.hidden = true;
                     deviceEl.textContent = data.device || 'this device';
+                    deviceDetailEl.textContent =
+                        'Device: ' + (data.deviceName || 'unknown device') +
+                        ' · App: ' + (data.appName || 'unknown app');
+                    ageEl.textContent = data.ageText || 'Requested at an unknown time.';
+                    urlWarning.hidden = !codeFromUrl;
                     submitRow.hidden = true;
                     confirm.hidden = false;
                 } catch (e) {
@@ -659,12 +690,16 @@ public static class Pages
 
             input.addEventListener('input', () => {
                 input.value = input.value.replace(/[^0-9]/g, '').slice(0, 6);
+                // Anything the user types is a typed code, not a code handed
+                // to them in a link.
+                codeFromUrl = false;
                 resetConfirm();
                 clearTimeout(timer);
                 if (input.value.length === 6) timer = setTimeout(doLookup, 150);
             });
 
             document.getElementById('cancel').addEventListener('click', () => {
+                codeFromUrl = false;
                 input.value = '';
                 resetConfirm();
                 input.focus();
@@ -679,7 +714,8 @@ public static class Pages
             });
 
             // A code from /sso/link?code=… only pre-fills the field. It is
-            // looked up (read-only) and still needs the confirmation click.
+            // looked up (read-only) and still needs the confirmation click;
+            // urlWarning marks it as lower-trust than a typed code.
             if (initialCode) {
                 input.value = initialCode;
                 doLookup();
@@ -687,13 +723,14 @@ public static class Pages
             </script></body></html>
             """;
 
-        var safeCode = QuickConnectCode.Normalize(code) ?? string.Empty;
         return template
             .Replace("%%STYLE%%", SharedStyle, StringComparison.Ordinal)
             .Replace("%%USERNAME%%", Encode(session.Username), StringComparison.Ordinal)
             .Replace("%%CSRF%%", Encode(csrfToken), StringComparison.Ordinal)
             .Replace("%%CODE%%", Encode(safeCode), StringComparison.Ordinal)
-            .Replace("%%INITIAL%%", ScriptString(safeCode), StringComparison.Ordinal);
+            .Replace("%%INITIAL%%", ScriptString(safeCode), StringComparison.Ordinal)
+            .Replace("%%FROMURL%%", fromUrl ? "true" : "false", StringComparison.Ordinal)
+            .Replace("%%LINKWARNING%%", Encode(linkWarning), StringComparison.Ordinal);
     }
 
     /// <summary>

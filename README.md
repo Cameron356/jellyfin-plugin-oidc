@@ -217,14 +217,21 @@ browsers, this still works:
 
 ### Linking from an app
 
-`/sso/link?code=NNNNNN` pre-fills the code. If the browser is not signed in yet, the code is carried through
-the provider sign-in and the field is filled when you come back. The usual confirmation still appears.
+`/sso/link?code=NNNNNN` pre-fills the code only while the Quick Connect request is under three minutes old and
+still waiting. If the browser is not signed in yet, the code is carried through the provider sign-in and
+re-checked when you come back. The confirmation shows the device, the app and how long ago the request was
+created; a code that came from a link also carries a warning that the link may have been sent by someone else.
+An older, unknown or already-approved code is not pre-filled: type the code shown on the device.
 
 ## Linking a TV
 
 1. On the TV, open Jellyfin and choose **Quick Connect**. It shows a 6-digit code.
 2. On a phone or computer, open `<your Jellyfin URL>/sso/link`.
 3. Sign in with your provider if asked, enter the code, confirm the device name, and approve.
+
+The confirmation shows the device and app that asked, and how old the request is. Approve only a code you can
+see on your own device. A code carried in a URL is pre-filled only when the request is under three minutes old,
+and is labelled as coming from a link; anything else must be typed.
 
 Quick Connect must be enabled in Jellyfin. The page needs a fresh sign-in: it uses a short-lived (15 minute)
 HMAC-signed, HttpOnly cookie created only by a successful OIDC sign-in, a CSRF token bound to that session,
@@ -252,6 +259,33 @@ plain-HTTP test servers.
   rate-limit counters and the recent-activity list live in memory. A restart clears them; links and settings
   are on disk.
 * **One provider per server.** Several providers would need a provider selector and separate settings.
+
+## Deploying behind a reverse proxy
+
+Three requests carry a sensitive value in the query string, because the Jellyfin 12.2 endpoints are shaped that
+way: `GET /QuickConnect/Connect?Secret=…` (the Quick Connect secret, which mints the session at
+`POST /Users/AuthenticateWithQuickConnect`), `/sso/callback?code=…` (the provider's authorization code) and
+`/sso/link?code=…` (the six-digit link code). The plugin never logs them, but a default proxy access log that
+records the full request line will.
+
+**Do not log query strings** for Jellyfin. In nginx, log `$uri` instead of `$request_uri` (or `$request`), for
+example:
+
+```nginx
+# Query strings are dropped from the access log. Use this format for the
+# Jellyfin vhost (or at least for /QuickConnect/, /sso/callback and /sso/link).
+log_format jellyfin_no_query '$remote_addr - $remote_user [$time_local] '
+                             '"$request_method $uri $server_protocol" '
+                             '$status $body_bytes_sent "$http_referer" "$http_user_agent"';
+
+access_log /var/log/nginx/jellyfin.access.log jellyfin_no_query;
+```
+
+`$uri` is the normalized request path without the query string. If other paths need their query strings for
+debugging, give these locations their own `access_log` with a query-free format (or a `map` that redacts
+`Secret`, `code` and `state`) instead of changing every vhost. With Caddy, Traefik, HAProxy or a tunnel, make
+sure the access log either omits query strings or redacts those three parameters. A request log is not the
+plugin's log: the plugin itself records only event names and usernames.
 
 ## Limitations
 
