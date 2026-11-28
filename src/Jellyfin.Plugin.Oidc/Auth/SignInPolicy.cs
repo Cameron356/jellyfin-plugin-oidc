@@ -52,7 +52,10 @@ public enum RefusalReason
     InvalidState,
 
     /// <summary>Jellyfin could not create a session (for example device rules).</summary>
-    SessionFailed
+    SessionFailed,
+
+    /// <summary>Too many pending sign-in requests were created from one network.</summary>
+    TooManyRequests
 }
 
 /// <summary>
@@ -82,6 +85,7 @@ public static class RefusalMessages
         RefusalReason.ProviderError => "Sign-in with your identity provider failed. Please try again.",
         RefusalReason.InvalidState => "Your sign-in session expired. Please start again.",
         RefusalReason.SessionFailed => "The server could not create a session for that account. Check the server log.",
+        RefusalReason.TooManyRequests => "Too many sign-in requests are waiting from your network. Wait a minute and try again.",
         _ => "Sign-in was refused.",
     };
 }
@@ -93,6 +97,25 @@ public static class RefusalMessages
 /// <param name="IsDisabled">Whether the account is disabled.</param>
 /// <param name="IsAdministrator">Whether the account currently has the admin flag.</param>
 public sealed record ExistingUser(string Username, bool IsDisabled, bool IsAdministrator);
+
+/// <summary>
+/// What happens when an identity has no stored link yet.
+/// </summary>
+public enum FirstSignInMode
+{
+    /// <summary>
+    /// Record a pending request and wait for an administrator to choose the
+    /// Jellyfin account. Nothing is linked without that click. This is the
+    /// default because the username claim is mutable at many providers.
+    /// </summary>
+    AdminApproval = 0,
+
+    /// <summary>
+    /// Match the username claim automatically (the pre-step-4 behaviour). Only
+    /// safe when the provider does not let users change their own username.
+    /// </summary>
+    TrustUsername = 1,
+}
 
 /// <summary>
 /// How the provider identity relates to the stored issuer+subject links.
@@ -141,6 +164,9 @@ public sealed record PolicyRequest
     /// <summary>Gets a value indicating whether unknown users may be created.</summary>
     public bool AllowCreateUsers { get; init; }
 
+    /// <summary>Gets what happens when the identity has no stored link yet.</summary>
+    public FirstSignInMode FirstSignInMode { get; init; } = FirstSignInMode.AdminApproval;
+
     /// <summary>Gets how the identity relates to the stored links.</summary>
     public IdentityLinkState Link { get; init; } = IdentityLinkState.FirstSignIn;
 
@@ -158,17 +184,26 @@ public sealed record PolicyRequest
 /// True when the issuer+subject link must be stored for this sign-in.
 /// </param>
 /// <param name="Reason">Why the sign-in was refused.</param>
+/// <param name="PendingApproval">
+/// True when the sign-in was not refused but is waiting for an administrator
+/// to choose the Jellyfin account. No session is created and no link is made.
+/// </param>
 public sealed record PolicyDecision(
     bool Allowed,
     bool CreateUser,
     bool GrantAdmin,
     bool LinkIdentity,
-    RefusalReason Reason)
+    RefusalReason Reason,
+    bool PendingApproval = false)
 {
     /// <summary>Creates a refusal decision.</summary>
     /// <param name="reason">The refusal reason.</param>
     /// <returns>A decision that refuses the sign-in.</returns>
     public static PolicyDecision Refuse(RefusalReason reason) => new(false, false, false, false, reason);
+
+    /// <summary>Creates a decision that waits for an administrator.</summary>
+    /// <returns>A decision that records a pending request instead of signing in.</returns>
+    public static PolicyDecision Pending() => new(false, false, false, false, RefusalReason.None, PendingApproval: true);
 }
 
 /// <summary>
@@ -250,6 +285,16 @@ public static class SignInPolicy
         if (create && !request.AllowCreateUsers)
         {
             return PolicyDecision.Refuse(RefusalReason.UserNotFound);
+        }
+
+        // With approval mode nothing is signed in or linked on the first
+        // sign-in, not even for a username match: an administrator records the
+        // request and chooses the Jellyfin account. The checks above (groups,
+        // e-mail, disabled accounts, unknown users, links to other identities)
+        // still refuse before a request is recorded.
+        if (!linked && request.FirstSignInMode == FirstSignInMode.AdminApproval)
+        {
+            return PolicyDecision.Pending();
         }
 
         var admin = Normalize(request.AdminGroups);

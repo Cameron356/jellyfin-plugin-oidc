@@ -1,5 +1,6 @@
 using System;
 using System.Xml.Serialization;
+using Jellyfin.Plugin.Oidc.Auth;
 using MediaBrowser.Model.Plugins;
 
 namespace Jellyfin.Plugin.Oidc;
@@ -54,6 +55,13 @@ public class PluginConfiguration : BasePluginConfiguration
     /// Gets or sets the login button text.
     /// </summary>
     public string ButtonText { get; set; } = "Sign in with single sign-on";
+
+    /// <summary>
+    /// Gets or sets what happens on an identity's first sign-in (no stored
+    /// link). Admin approval is the safe default: nothing is linked until an
+    /// administrator chooses the Jellyfin account.
+    /// </summary>
+    public FirstSignInMode FirstSignInMode { get; set; } = Auth.FirstSignInMode.AdminApproval;
 
     /// <summary>
     /// Gets or sets a value indicating whether unknown usernames may be created.

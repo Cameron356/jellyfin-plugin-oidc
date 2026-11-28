@@ -37,6 +37,16 @@ export default function (view) {
     element.style.color = isError ? "#ff8b8b" : "";
   }
 
+  let allowCreating = false;
+
+  function toggleModeWarning() {
+    const unsafe = q("firstSignInMode").value === "trust-username";
+    q("mode-warning").hidden = !unsafe;
+    q("mode-description").textContent = unsafe
+      ? "The username claim finds the Jellyfin account on the first sign-in. Only safe when users cannot rename themselves at the provider."
+      : "An identity with no link is not signed in. It waits for you to choose the Jellyfin account.";
+  }
+
   function fill(config) {
     q("issuer").value = config.issuer || "";
     q("clientId").value = config.clientId || "";
@@ -48,13 +58,16 @@ export default function (view) {
     q("allowedGroups").value = arrayToLines(config.allowedGroups);
     q("adminGroups").value = arrayToLines(config.adminGroups);
     q("buttonText").value = config.buttonText || "";
+    q("firstSignInMode").value = config.firstSignInMode === "trust-username" ? "trust-username" : "admin-approval";
     q("allowCreate").checked = !!config.allowCreatingNewUsers;
+    allowCreating = !!config.allowCreatingNewUsers;
     q("requireVerifiedEmail").checked = config.requireVerifiedEmail !== false;
     q("allowInsecureCookies").checked = !!config.allowInsecureCookies;
     q("publicBaseUrl").value = config.publicBaseUrl || "";
     q("secret-state").textContent = config.hasClientSecret
       ? "A client secret is stored. Leave the field blank to keep it."
       : "No client secret stored. Leave blank for a public client that uses PKCE only.";
+    toggleModeWarning();
     updateSnippet();
   }
 
@@ -79,6 +92,7 @@ export default function (view) {
       allowedGroups: linesToArray(q("allowedGroups").value),
       adminGroups: linesToArray(q("adminGroups").value),
       buttonText: q("buttonText").value.trim(),
+      firstSignInMode: q("firstSignInMode").value,
       allowCreatingNewUsers: q("allowCreate").checked,
       requireVerifiedEmail: q("requireVerifiedEmail").checked,
       allowInsecureCookies: q("allowInsecureCookies").checked,
@@ -124,10 +138,184 @@ export default function (view) {
     });
   }
 
+  let users = [];
+
+  async function loadUsers() {
+    try {
+      const data = await ApiClient.getJSON(url("users"));
+      users = data.users || [];
+    } catch (error) {
+      users = [];
+    }
+
+    const select = q("link-user");
+    select.innerHTML = "";
+    users.forEach((user) => {
+      const option = document.createElement("option");
+      option.value = user.id;
+      option.textContent = user.username + userFlags(user);
+      select.appendChild(option);
+    });
+  }
+
+  function userFlags(user) {
+    const flags = [];
+    if (user.isAdministrator) flags.push("admin");
+    if (user.isDisabled) flags.push("disabled");
+    return flags.length ? " (" + flags.join(", ") + ")" : "";
+  }
+
+  function showPendingError(message) {
+    const box = q("pending-error");
+    box.hidden = !message;
+    box.textContent = message || "";
+  }
+
+  async function pendingAction(path, body) {
+    try {
+      const response = await ApiClient.ajax({
+        type: "POST",
+        url: url(path),
+        data: JSON.stringify(body),
+        contentType: "application/json",
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        showPendingError(result.message || "The request could not be completed.");
+        return false;
+      }
+
+      showPendingError("");
+      await loadPending();
+      await loadLinks();
+      await loadAudit();
+      return true;
+    } catch (error) {
+      showPendingError("Could not reach the server: " + error);
+      return false;
+    }
+  }
+
+  async function loadPending() {
+    const body = q("pending-body");
+    body.innerHTML = "";
+    showPendingError("");
+    let entries = [];
+    try {
+      const data = await ApiClient.getJSON(url("pending"));
+      entries = data.pending || [];
+    } catch (error) {
+      showPendingError("Could not load the pending requests: " + error);
+      return;
+    }
+
+    if (!entries.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 5;
+      cell.textContent = "No requests are waiting.";
+      row.appendChild(cell);
+      body.appendChild(row);
+      return;
+    }
+
+    entries.forEach((entry) => {
+      const row = document.createElement("tr");
+
+      const time = document.createElement("td");
+      time.textContent = new Date(entry.createdAt).toLocaleString();
+      row.appendChild(time);
+
+      const account = document.createElement("td");
+      account.textContent = entry.username || "(no username)";
+      if (entry.email) {
+        const email = document.createElement("div");
+        email.className = "fieldDescription";
+        email.textContent = entry.email + (entry.emailVerified === true ? " (verified)" : "");
+        account.appendChild(email);
+      }
+      if (entry.suggestedUserIsAdministrator) {
+        const warning = document.createElement("div");
+        warning.className = "fieldDescription";
+        warning.style.color = "#ff8b8b";
+        warning.textContent = "The name matches an administrator account.";
+        account.appendChild(warning);
+      }
+      row.appendChild(account);
+
+      const groups = document.createElement("td");
+      groups.textContent = (entry.groups || []).join(", ");
+      row.appendChild(groups);
+
+      const chooser = document.createElement("td");
+      const select = document.createElement("select");
+      select.className = "emby-select";
+      users.forEach((user) => {
+        const option = document.createElement("option");
+        option.value = user.id;
+        option.textContent = user.username + userFlags(user);
+        if (entry.suggestedUserId === user.id) option.selected = true;
+        select.appendChild(option);
+      });
+      if (allowCreating && entry.username) {
+        const create = document.createElement("option");
+        create.value = "__create__";
+        create.textContent = 'Create user "' + entry.username + '"';
+        select.appendChild(create);
+      }
+      chooser.appendChild(select);
+      row.appendChild(chooser);
+
+      const actions = document.createElement("td");
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.className = "raised button-submit";
+      approve.textContent = "Approve";
+      const reject = document.createElement("button");
+      reject.type = "button";
+      reject.className = "raised button-alt";
+      reject.textContent = "Reject";
+      reject.style.marginLeft = ".5em";
+
+      approve.addEventListener("click", async () => {
+        approve.disabled = true;
+        reject.disabled = true;
+        const body = select.value === "__create__"
+          ? { id: entry.id, createUser: true }
+          : { id: entry.id, userId: select.value };
+        if (!(await pendingAction("pending/approve", body))) {
+          approve.disabled = false;
+          reject.disabled = false;
+        }
+      });
+      reject.addEventListener("click", async () => {
+        approve.disabled = true;
+        reject.disabled = true;
+        if (!(await pendingAction("pending/reject", { id: entry.id }))) {
+          approve.disabled = false;
+          reject.disabled = false;
+        }
+      });
+
+      actions.appendChild(approve);
+      actions.appendChild(reject);
+      row.appendChild(actions);
+      body.appendChild(row);
+    });
+  }
+
   q("buttonText").addEventListener("input", updateSnippet);
+  q("firstSignInMode").addEventListener("change", toggleModeWarning);
+  q("allowCreate").addEventListener("change", () => {
+    allowCreating = q("allowCreate").checked;
+  });
   q("refresh-audit").addEventListener("click", (event) => {
     event.preventDefault();
     loadAudit();
+  });
+  q("refresh-pending").addEventListener("click", (event) => {
+    event.preventDefault();
+    loadPending();
   });
 
   q("refresh-links").addEventListener("click", (event) => {
@@ -267,7 +455,12 @@ export default function (view) {
         "Token: " + (result.tokenEndpoint || "(missing)"),
         "JWKS: " + (result.jwksUri || "(missing)"),
         "Userinfo: " + (result.userinfoEndpoint || "(not offered)"),
+        "Claims: " + ((result.claimsSupported || []).length ? result.claimsSupported.join(", ") : "(not advertised)"),
+        "Advertises email_verified: " + (result.advertisesEmailVerified ? "yes" : "no"),
       ];
+      if (!result.advertisesEmailVerified) {
+        lines.push("Note: if the provider never sends email_verified, turn off \"Require a verified e-mail address\".");
+      }
       if (result.warning) {
         lines.push("Warning: " + result.warning);
       }
@@ -278,7 +471,48 @@ export default function (view) {
     }
   });
 
+  q("add-link").addEventListener("click", async (event) => {
+    event.preventDefault();
+    const status = q("link-status");
+    status.style.color = "";
+    const userId = q("link-user").value;
+    if (!q("link-subject").value.trim() || !userId) {
+      status.style.color = "#ff8b8b";
+      status.textContent = "A subject and a Jellyfin user are required.";
+      return;
+    }
+
+    status.textContent = "Adding…";
+    try {
+      const response = await ApiClient.ajax({
+        type: "POST",
+        url: url("link"),
+        data: JSON.stringify({
+          issuer: q("link-issuer").value.trim(),
+          subject: q("link-subject").value.trim(),
+          userId: userId,
+        }),
+        contentType: "application/json",
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.linked) {
+        status.style.color = "#ff8b8b";
+        status.textContent = result.message || "Could not add the link.";
+        return;
+      }
+
+      status.textContent = "Linked " + (result.username || "the account") + ".";
+      q("link-subject").value = "";
+      await loadLinks();
+      await loadAudit();
+    } catch (error) {
+      status.style.color = "#ff8b8b";
+      status.textContent = "Could not add the link: " + error;
+    }
+  });
+
   loadConfig();
   loadLinks();
   loadAudit();
+  loadUsers().then(loadPending);
 }

@@ -119,7 +119,13 @@ MOCK_CONFIG='{
       {"requestParam": "client_id", "match": "rename-frank", "claims": {"sub": "frank-sub", "aud": ["rename-frank"], "preferred_username": "frank", "email_verified": true, "groups": ["media-users"]}},
       {"requestParam": "code", "match": "*", "claims": {"sub": "fallback-sub", "aud": ["jellyfin-oidc-e2e"], "preferred_username": "nobody", "email_verified": true, "groups": ["media-users"]}}
     ]},
-    {"issuerId": "missing-name", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "nameless-sub", "aud": ["jellyfin-oidc-e2e"], "email_verified": true, "groups": ["media-users"]}}]}
+    {"issuerId": "missing-name", "requestMappings": [{"requestParam": "code", "match": "*", "claims": {"sub": "nameless-sub", "aud": ["jellyfin-oidc-e2e"], "email_verified": true, "groups": ["media-users"]}}]},
+    {"issuerId": "approval", "requestMappings": [
+      {"requestParam": "client_id", "match": "approval-gina", "claims": {"sub": "gina-sub", "aud": ["approval-gina"], "preferred_username": "gina", "email": "gina@example.com", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "approval-thief", "claims": {"sub": "thief-sub", "aud": ["approval-thief"], "preferred_username": "henry", "email": "thief@example.com", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "approval-ivan", "claims": {"sub": "ivan-sub", "aud": ["approval-ivan"], "preferred_username": "ivan", "email": "ivan@example.com", "email_verified": true, "groups": ["media-users"]}},
+      {"requestParam": "client_id", "match": "approval-other", "claims": {"sub": "other-sub", "aud": ["approval-other"], "preferred_username": "henry", "email": "other@example.com", "email_verified": true, "groups": ["media-users"]}}
+    ]}
   ]
 }'
 
@@ -251,6 +257,9 @@ DAVE_ID=$(mkuser dave)
 ERIN_ID=$(mkuser erin)
 FRANK_ID=$(mkuser frank)
 BOSS_ID=$(mkuser boss)
+GINA_ID=$(mkuser gina)
+HENRY_ID=$(mkuser henry)
+IVAN_ID=$(mkuser ivan)
 
 if [ -z "$ALICE_ID" ] || [ -z "$DAVE_ID" ] || [ -z "$BOSS_ID" ]; then
   echo "could not create test users" >&2
@@ -272,11 +281,12 @@ is_admin() { # userId
   curl -s "$JF/Users/$1" "${ADMIN_AUTH[@]}" | jq -r '.Policy.IsAdministrator'
 }
 
-configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] [requireVerified] [insecureCookies]
+configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] [requireVerified] [insecureCookies] [mode]
   local issuer=$1 allowed=$2 admins=$3 create=$4
   local clientId=${5:-$CLIENT_ID}
   local verified=${6:-true}
   local insecure=${7:-true}
+  local mode=${8:-trust-username}
   local body
   body=$(jq -n \
     --arg issuer "$issuer" \
@@ -286,11 +296,13 @@ configure() { # issuer allowedGroupsJson adminGroupsJson allowCreate [clientId] 
     --argjson create "$create" \
     --argjson verified "$verified" \
     --argjson insecure "$insecure" \
+    --arg mode "$mode" \
+    --arg base "$JF" \
     '{issuer: $issuer, clientId: $clientId, clientSecret: "", scopes: "openid profile email groups",
       usernameClaim: "preferred_username", groupsClaim: "groups", allowedGroups: $allowed,
       adminGroups: $admins, buttonText: "Sign in with the test provider",
-      allowCreatingNewUsers: $create, requireVerifiedEmail: $verified,
-      allowInsecureCookies: $insecure, publicBaseUrl: ""}')
+      firstSignInMode: $mode, allowCreatingNewUsers: $create, requireVerifiedEmail: $verified,
+      allowInsecureCookies: $insecure, publicBaseUrl: $base}')
   curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$body" | jq -e '.saved == true' >/dev/null
 }
 
@@ -316,6 +328,27 @@ login_name() { # prefix -> username the issued token belongs to
 
 links_json() { curl -s "$JF/sso/admin/links" "${ADMIN_AUTH[@]}"; }
 
+pending_json() { curl -s "$JF/sso/admin/pending" "${ADMIN_AUTH[@]}"; }
+
+approve_pending() { # id [userId]
+  local id=$1 userId=${2:-}
+  local body
+  if [ -n "$userId" ]; then
+    body=$(jq -n --arg id "$id" --arg userId "$userId" '{id: $id, userId: $userId}')
+  else
+    body=$(jq -n --arg id "$id" '{id: $id, createUser: true}')
+  fi
+  curl -s -o "$WORKDIR/http/approve.json" -w '%{http_code}' \
+    -X POST "$JF/sso/admin/pending/approve" "${ADMIN_AUTH[@]}" -d "$body"
+}
+
+reject_pending() { # id
+  local body
+  body=$(jq -n --arg id "$1" '{id: $id}')
+  curl -s -o "$WORKDIR/http/reject.json" -w '%{http_code}' \
+    -X POST "$JF/sso/admin/pending/reject" "${ADMIN_AUTH[@]}" -d "$body"
+}
+
 # ------------------------------------------------------------- plugin loaded
 
 PLUGINS=$(curl -s "$JF/Plugins" "${ADMIN_AUTH[@]}")
@@ -325,6 +358,30 @@ CONFIG_PAGE=$(curl -s "$JF/web/configurationpage?name=OIDC")
 expect_contains "config page served" "$CONFIG_PAGE" 'data-controller="__plugin/OIDC.js"'
 CONFIG_JS=$(curl -s "$JF/web/configurationpage?name=OIDC.js")
 expect_contains "config page module served" "$CONFIG_JS" "export default"
+
+# ---------------------------------------------------------- defaults/guardrails
+
+# Saving without a first-sign-in mode keeps the default (admin approval).
+DEFAULT_BODY=$(jq -n \
+  --arg issuer "$ISSUER_BASE/alice" \
+  --arg clientId "$CLIENT_ID" \
+  --arg base "$JF" \
+  '{issuer: $issuer, clientId: $clientId, clientSecret: "", scopes: "openid profile email groups",
+    usernameClaim: "preferred_username", groupsClaim: "groups", allowedGroups: ["media-users"],
+    adminGroups: ["admins"], buttonText: "Sign in", allowCreatingNewUsers: false,
+    requireVerifiedEmail: true, allowInsecureCookies: true, publicBaseUrl: $base}')
+curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$DEFAULT_BODY" | jq -e '.saved == true' >/dev/null
+expect_eq "first sign-in defaults to admin approval" "admin-approval" \
+  "$(curl -s "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" | jq -r '.firstSignInMode')"
+
+# The redirect URI must not be built from the request's Host header: sign-in
+# refuses to start while the public base URL is empty.
+NO_BASE_BODY=$(printf '%s' "$DEFAULT_BODY" | jq '.publicBaseUrl = ""')
+curl -s -X POST "$JF/sso/admin/config" "${ADMIN_AUTH[@]}" -d "$NO_BASE_BODY" >/dev/null
+NO_BASE_START=$(curl -s -o "$WORKDIR/http/no-base.html" -w '%{http_code}' "$JF/sso/start")
+expect_eq "sign-in refuses to start without a public base URL" "503" "$NO_BASE_START"
+expect_contains "the missing base URL message is for the owner" \
+  "$(cat "$WORKDIR/http/no-base.html")" "public base URL"
 
 # ------------------------------------------------------------ start redirect
 
@@ -488,6 +545,94 @@ expect_eq "deleted linked user is refused" "403" "$(cat "$WORKDIR/http/rename-fr
 expect_contains "deleted linked user message" "$(cat "$WORKDIR/http/rename-frank-gone.complete.json")" "no longer exists"
 expect_eq "the dead link is shown as missing" "false" "$(links_json | jq -r '[.links[] | select(.subject == "frank-sub")][0].userExists')"
 
+# ---------------------------------------------------- admin approval mode
+
+# A first-time identity is not signed in and not linked: it becomes a pending
+# request, and an administrator chooses the Jellyfin account.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-gina true true admin-approval
+sign_in approval-gina "$WORKDIR/http/appr-gina"
+expect_eq "approval mode does not sign in a first-time identity" "200" "$(cat "$WORKDIR/http/appr-gina.code")"
+expect_eq "approval mode returns a pending result" "true" "$(jq -r '.pending // false' "$WORKDIR/http/appr-gina.complete.json")"
+expect_eq "approval mode issues no access token" "" "$(jq -r '.accessToken // empty' "$WORKDIR/http/appr-gina.complete.json")"
+expect_eq "nothing is linked before approval" "0" "$(links_json | jq -r '[.links[] | select(.subject == "gina-sub")] | length')"
+
+PENDING=$(pending_json)
+PENDING_ID=$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].id // empty')
+expect_eq "pending request is listed" "gina" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].username // empty')"
+expect_eq "pending request carries the e-mail" "gina@example.com" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].email // empty')"
+expect_eq "pending request suggests the username match" "$GINA_ID" "$(printf '%s' "$PENDING" | jq -r '[.pending[] | select(.subject == "gina-sub")][0].suggestedUserId // empty')"
+if [ -n "$PENDING_ID" ]; then record "pending request has an id" ok; else record "pending request has an id" fail; fi
+
+USERS_JSON=$(curl -s "$JF/sso/admin/users" "${ADMIN_AUTH[@]}")
+expect_eq "admin user picker lists users" "true" "$(printf '%s' "$USERS_JSON" | jq -r '[.users[] | select(.username == "gina")] | length == 1')"
+
+APPROVE_CODE=$(approve_pending "$PENDING_ID" "$GINA_ID")
+expect_eq "admin approval returns 200" "200" "$APPROVE_CODE"
+expect_eq "admin approval made the link" "true" "$(links_json | jq -r '[.links[] | select(.subject == "gina-sub" and .username == "gina")] | length == 1')"
+expect_eq "the approved request is removed" "0" "$(pending_json | jq -r '[.pending[] | select(.subject == "gina-sub")] | length')"
+
+sign_in approval-gina "$WORKDIR/http/appr-gina2"
+expect_eq "approved user signs in" "200" "$(cat "$WORKDIR/http/appr-gina2.code")"
+expect_eq "approved user is gina" "gina" "$(login_name "$WORKDIR/http/appr-gina2")"
+
+# The rename attack in approval mode: a fresh identity claiming henry's name
+# only creates a request. It gets no token and no link unless an administrator
+# approves it, and this one is rejected.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-thief true true admin-approval
+sign_in approval-thief "$WORKDIR/http/appr-thief"
+expect_eq "rename attempt is only a pending request" "true" "$(jq -r '.pending // false' "$WORKDIR/http/appr-thief.complete.json")"
+expect_eq "rename attempt gets no access token" "" "$(jq -r '.accessToken // empty' "$WORKDIR/http/appr-thief.complete.json")"
+expect_eq "rename attempt creates no link" "0" "$(links_json | jq -r '[.links[] | select(.subject == "thief-sub")] | length')"
+THIEF_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "thief-sub")][0].id // empty')
+expect_eq "rename attempt names the claimed user" "henry" "$(pending_json | jq -r '[.pending[] | select(.subject == "thief-sub")][0].username // empty')"
+REJECT_CODE=$(reject_pending "$THIEF_PENDING_ID")
+expect_eq "admin rejection returns 200" "200" "$REJECT_CODE"
+expect_eq "the rejected request is removed" "0" "$(pending_json | jq -r '[.pending[] | select(.subject == "thief-sub")] | length')"
+expect_eq "rejecting leaves the account unlinked" "0" "$(links_json | jq -r '[.links[] | select(.subject == "thief-sub")] | length')"
+expect_eq "rejecting leaves henry enabled and unlinked" "true" "$(curl -s "$JF/Users/$HENRY_ID" "${ADMIN_AUTH[@]}" | jq -r '[.Policy.IsDisabled] | length == 1')"
+
+# Approving onto an account that is already linked to another identity must be
+# refused, and must not move the existing binding.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-other true true admin-approval
+sign_in approval-other "$WORKDIR/http/appr-other"
+OTHER_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "other-sub")][0].id // empty')
+BAD_APPROVE=$(approve_pending "$OTHER_PENDING_ID" "$GINA_ID")
+expect_eq "approving onto a linked account is refused" "409" "$BAD_APPROVE"
+expect_eq "the refusal says already linked" "already-linked" "$(jq -r '.reason // empty' "$WORKDIR/http/approve.json")"
+expect_eq "the existing binding did not move" "gina-sub" "$(links_json | jq -r '[.links[] | select(.userId == "'"$GINA_ID"'")][0].subject // empty')"
+reject_pending "$OTHER_PENDING_ID" >/dev/null
+
+# An administrator can pre-link an account directly, then the person's first
+# sign-in finds the link.
+configure "$ISSUER_BASE/approval" '["media-users"]' '["admins"]' false approval-ivan true true admin-approval
+ADD_LINK_BODY=$(jq -n --arg subject "ivan-sub" --arg userId "$IVAN_ID" '{subject: $subject, userId: $userId}')
+ADD_LINK_CODE=$(curl -s -o "$WORKDIR/http/add-link.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/link" "${ADMIN_AUTH[@]}" -d "$ADD_LINK_BODY")
+expect_eq "admin can add a link directly" "200" "$ADD_LINK_CODE"
+expect_eq "the direct link was made" "true" "$(jq -r '.linked // false' "$WORKDIR/http/add-link.json")"
+sign_in approval-ivan "$WORKDIR/http/appr-ivan"
+expect_eq "pre-linked user signs in" "200" "$(cat "$WORKDIR/http/appr-ivan.code")"
+expect_eq "pre-linked user is ivan" "ivan" "$(login_name "$WORKDIR/http/appr-ivan")"
+
+# Unlinking accepts a trailing slash on the issuer, and the unlinked account is
+# not claimable by name in approval mode: the next sign-in is a new request.
+UNLINK_BODY=$(jq -n --arg issuer "$ISSUER_BASE/approval/" --arg subject "ivan-sub" '{issuer: $issuer, subject: $subject}')
+UNLINK_CODE=$(curl -s -o "$WORKDIR/http/unlink.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/unlink" "${ADMIN_AUTH[@]}" -d "$UNLINK_BODY")
+expect_eq "unlink accepts a trailing slash on the issuer" "200" "$UNLINK_CODE"
+expect_eq "the trailing-slash unlink removed the link" "true" "$(jq -r '.removed' "$WORKDIR/http/unlink.json")"
+UNLINK_MISSING_CODE=$(curl -s -o "$WORKDIR/http/unlink-missing.json" -w '%{http_code}' \
+  -X POST "$JF/sso/admin/unlink" "${ADMIN_AUTH[@]}" -d "$UNLINK_BODY")
+expect_eq "unlinking a missing link returns 404" "404" "$UNLINK_MISSING_CODE"
+expect_eq "the not-found reason is distinct" "not-found" "$(jq -r '.reason' "$WORKDIR/http/unlink-missing.json")"
+
+sign_in approval-ivan "$WORKDIR/http/appr-ivan2"
+expect_eq "unlinked account is not claimable in approval mode" "true" "$(jq -r '.pending // false' "$WORKDIR/http/appr-ivan2.complete.json")"
+expect_eq "unlinked account gets no access token" "" "$(jq -r '.accessToken // empty' "$WORKDIR/http/appr-ivan2.complete.json")"
+expect_eq "unlinked account stays unlinked" "0" "$(links_json | jq -r '[.links[] | select(.subject == "ivan-sub")] | length')"
+IVAN_PENDING_ID=$(pending_json | jq -r '[.pending[] | select(.subject == "ivan-sub")][0].id // empty')
+reject_pending "$IVAN_PENDING_ID" >/dev/null
+
 # ------------------------------------------------------------ Quick Connect
 
 configure "$ISSUER_BASE/alice" '["media-users"]' '["admins"]' false
@@ -543,6 +688,7 @@ expect_eq "link attempts are rate limited" "1" "$RATE_LIMITED"
 TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\"$ISSUER_BASE/alice\"}")
 expect_eq "test connection works" "true" "$(printf '%s' "$TEST" | jq -r '.ok')"
 expect_contains "test connection finds the authorize endpoint" "$(printf '%s' "$TEST" | jq -r '.authorizationEndpoint')" "/authorize"
+expect_eq "test connection reports its email_verified check" "true" "$(printf '%s' "$TEST" | jq -r 'has("advertisesEmailVerified")')"
 
 BAD_TEST=$(curl -s -X POST "$JF/sso/admin/test" "${ADMIN_AUTH[@]}" -d "{\"issuer\":\"http://$MOCK_IP:9/nope\"}")
 expect_contains "failed connection test explains itself" "$(printf '%s' "$BAD_TEST" | jq -r '.error')" "Could not load the discovery document"
@@ -567,6 +713,10 @@ expect_eq "audit records a TV link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.en
 expect_eq "audit records an account link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "account-linked")] | length > 0')"
 expect_eq "audit records an ignored username claim" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "username-ignored")] | length > 0')"
 expect_eq "audit records why a link was refused" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.detail == "UsernameLinkedToAnotherAccount")] | length > 0')"
+expect_eq "audit records a pending request" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "approval-requested")] | length > 0')"
+expect_eq "audit records an approval" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "approval-approved")] | length > 0')"
+expect_eq "audit records a rejection" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "approval-rejected")] | length > 0')"
+expect_eq "audit records a direct link" "true" "$(printf '%s' "$AUDIT" | jq -r '[.entries[] | select(.event == "link-added")] | length > 0')"
 
 # ---------------------------------------------------------------- summary
 

@@ -1,11 +1,11 @@
 // Checks the admin configuration page in a real browser. It signs in with the
 // normal password form (proving password login still works), opens the plugin
 // page inside the web app, tests the connection, reads the audit view and saves.
-// Same prerequisites as browser.js.
+// Same prerequisites as browser.js (KEEP=1 stack, --network host).
 
 const { chromium } = require('playwright-core');
 
-const base = 'http://jfsso-e2e-jellyfin:8096';
+const base = 'http://127.0.0.1:18196';
 const problems = [];
 
 (async () => {
@@ -36,6 +36,22 @@ const problems = [];
   if (!issuer.includes('/alice')) problems.push('settings did not load');
   if (!allowed.includes('media-users')) problems.push('allowed groups did not load');
 
+  const mode = await page.inputValue('#firstSignInMode');
+  console.log('first sign-in mode:', mode);
+  if (mode !== 'trust-username') problems.push('the saved first sign-in mode did not load');
+  const modeWarning = await page.locator('#mode-warning').isVisible();
+  console.log('unsafe mode warning visible:', modeWarning);
+  if (!modeWarning) problems.push('the trust-username warning was not shown');
+
+  await page.waitForSelector('#pending-body tr', { timeout: 15000 });
+  const pendingRows = await page.locator('#pending-body tr').count();
+  const pendingText = await page.locator('#pending-body').innerText();
+  console.log('pending rows:', pendingRows, '|', pendingText.replace(/\n/g, ' '));
+  if (!pendingRows) problems.push('the pending table did not render');
+
+  const hasAddLink = await page.locator('#link-subject').isVisible();
+  if (!hasAddLink) problems.push('the add-link form is missing');
+
   await page.click('#test');
   await page.waitForFunction(
     () => {
@@ -44,7 +60,9 @@ const problems = [];
     },
     { timeout: 15000 }
   );
-  console.log('test result:', (await page.locator('#test-result').innerText()).split('\n')[0]);
+  const testText = await page.locator('#test-result').innerText();
+  console.log('test result:', testText.split('\n')[0]);
+  if (!testText.includes('Advertises email_verified')) problems.push('the connection test did not report email_verified');
 
   const rows = await page.locator('#audit-body tr').count();
   const firstRow = rows ? await page.locator('#audit-body tr').first().innerText() : '(none)';

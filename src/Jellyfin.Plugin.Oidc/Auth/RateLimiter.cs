@@ -127,14 +127,17 @@ public sealed class RateLimiter
         var removed = 0;
         foreach (var pair in _hits)
         {
-            // The queue is ordered oldest first, so an old head means everything
-            // in it has expired.
-            if (pair.Value.Count == 0 || pair.Value.Peek() <= cutoff)
+            // Mirror TryAcquire: drop only the hits that have left the window,
+            // then remove the key only when nothing live is left. Testing the
+            // oldest hit alone would throw away newer hits that still count.
+            while (pair.Value.Count > 0 && pair.Value.Peek() <= cutoff)
             {
-                if (_hits.TryRemove(pair.Key, out _))
-                {
-                    removed++;
-                }
+                pair.Value.Dequeue();
+            }
+
+            if (pair.Value.Count == 0 && _hits.TryRemove(pair.Key, out _))
+            {
+                removed++;
             }
         }
 
@@ -173,4 +176,11 @@ public sealed class SignInRateLimits
 {
     /// <summary>Gets the per-IP limiter for /sso/start.</summary>
     public RateLimiter PerIp { get; } = new(60, TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Gets the per-IP limiter for recording pending approval requests. Group,
+    /// e-mail and account checks have already run, so this only stops one
+    /// network filling the administrator's queue.
+    /// </summary>
+    public RateLimiter PendingPerIp { get; } = new(30, TimeSpan.FromMinutes(1));
 }

@@ -31,8 +31,12 @@ public class SessionTokenServiceTests
         var now = DateTimeOffset.UtcNow;
         var cookie = service.CreateCookie(Guid.NewGuid(), "alice", now, TimeSpan.FromMinutes(15));
 
+        // Flip a bit in the signature bytes: changing the last base64 character
+        // is not reliable because its spare padding bits may decode the same.
         var parts = cookie.Split('.');
-        var tampered = parts[0] + "." + parts[1] + "." + parts[2].Substring(0, parts[2].Length - 1) + (parts[2].EndsWith('A') ? "B" : "A");
+        var signature = Tokens.FromBase64Url(parts[2]);
+        signature[0] ^= 0x01;
+        var tampered = parts[0] + "." + parts[1] + "." + Tokens.Base64Url(signature);
 
         Assert.False(service.TryValidate(tampered, now, out _));
         Assert.False(service.TryValidate("garbage", now, out _));

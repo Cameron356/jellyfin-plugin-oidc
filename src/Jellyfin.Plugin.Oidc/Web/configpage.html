@@ -74,11 +74,31 @@
             </div>
 
             <div class="inputContainer">
+              <label class="inputLabel inputLabelUnfocused" for="firstSignInMode">First sign-in</label>
+              <select id="firstSignInMode" class="emby-select">
+                <option value="admin-approval">Admin approval (recommended)</option>
+                <option value="trust-username">Trust the username claim (unsafe)</option>
+              </select>
+              <div class="fieldDescription" id="mode-description">
+                An identity with no link is not signed in. It waits for you to choose the Jellyfin account.
+              </div>
+              <div class="notice bad" id="mode-warning" hidden>
+                <strong>Unsafe:</strong> anyone who can rename their provider account to another user's name can be
+                signed in as that Jellyfin user. Only use this when your provider does not let users change their own
+                username.
+              </div>
+            </div>
+
+            <div class="inputContainer">
               <label class="checkboxContainer">
                 <input id="allowCreate" is="emby-checkbox" type="checkbox" />
-                <span>Allow creating new Jellyfin users on first sign-in</span>
+                <span>Allow creating new Jellyfin users</span>
               </label>
-              <div class="fieldDescription">Off by default. When off, unknown usernames are refused and logged.</div>
+              <div class="fieldDescription">
+                Off by default. In admin-approval mode this allows approving a request by creating an account; with
+                trust-username mode an unknown username is created automatically. When off, unknown usernames are
+                refused.
+              </div>
             </div>
 
             <div class="inputContainer">
@@ -87,8 +107,9 @@
                 <span>Require a verified e-mail address</span>
               </label>
               <div class="fieldDescription">
-                On by default: a missing or false <code>email_verified</code> claim refuses the sign-in. Turn this off
-                only if your provider never sends the claim.
+                On by default: a missing or false <code>email_verified</code> claim refuses the sign-in, not just a
+                false one. This is fail-closed. Use <strong>Test connection</strong> to see whether your provider
+                advertises <code>email_verified</code>; turn this off only if it never sends the claim.
               </div>
             </div>
 
@@ -122,6 +143,29 @@
 
           <div id="test-result" class="notice" hidden></div>
 
+          <h2>Pending sign-in requests</h2>
+          <p class="fieldDescription">
+            In admin-approval mode a first sign-in is not linked until you choose the account here. Choose the
+            Jellyfin user (the username match is pre-selected when there is one) and approve, or reject the request.
+            Nothing in this list has been signed in.
+          </p>
+          <div id="pending-error" class="notice bad" hidden></div>
+          <button is="emby-button" id="refresh-pending" type="button" class="raised button-alt">
+            <span>Refresh</span>
+          </button>
+          <table class="detailTable" style="margin-top: 1em">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Provider account</th>
+                <th>Groups</th>
+                <th>Jellyfin user</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="pending-body"></tbody>
+          </table>
+
           <h2>Linked accounts</h2>
           <p class="fieldDescription">
             Each Jellyfin account is bound to one provider identity (issuer + subject). The username is only used the
@@ -144,6 +188,28 @@
             </thead>
             <tbody id="links-body"></tbody>
           </table>
+
+          <h2>Add a link</h2>
+          <p class="fieldDescription">
+            Pre-link a provider identity to a Jellyfin user. Useful for setting accounts up in bulk before anyone
+            signs in. The issuer can stay empty to use the configured issuer.
+          </p>
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="link-issuer">Issuer (optional)</label>
+            <input id="link-issuer" is="emby-input" type="text" placeholder="Use the configured issuer" />
+          </div>
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="link-subject">Subject</label>
+            <input id="link-subject" is="emby-input" type="text" placeholder="The provider's sub claim" />
+          </div>
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="link-user">Jellyfin user</label>
+            <select id="link-user" class="emby-select"></select>
+          </div>
+          <button is="emby-button" id="add-link" type="button" class="raised button-submit">
+            <span>Add link</span>
+          </button>
+          <span id="link-status" class="fieldDescription"></span>
 
           <h2>Recent activity</h2>
           <p class="fieldDescription">The last 100 sign-ins, refusals and TV links since the server started. Never contains tokens or codes.</p>

@@ -5,9 +5,13 @@
 // "jfsso-e2e" Docker network. Run it from a container that has Chromium and
 // the playwright-core npm package:
 //
-//   docker run --rm --network jfsso-e2e -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+//   docker run --rm --network host -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
 //     -v "$PWD/tests/e2e:/w" -w /w mcr.microsoft.com/playwright:v1.55.0-noble \
 //     node browser.js
+//
+// It uses --network host because the throwaway Jellyfin's public base URL is
+// http://127.0.0.1:18196 (the plugin refuses to build a redirect URI from the
+// request Host header).
 //
 // It signs in through the mock provider in a real browser, checks that the
 // stock web client's localStorage credentials were written, then links a
@@ -19,7 +23,7 @@ const { chromium } = require('playwright-core');
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
   const context = await browser.newContext();
   const page = await context.newPage();
-  const base = 'http://jfsso-e2e-jellyfin:8096';
+  const base = 'http://127.0.0.1:18196';
   const problems = [];
 
   page.on('pageerror', (error) => problems.push('pageerror: ' + error.message));

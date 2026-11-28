@@ -126,9 +126,10 @@ public static class Pages
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <title>Signing in…</title><style>%%STYLE%%</style></head>
             <body><main class="card">
-            <h1>Signing you in…</h1>
+            <h1 id="title">Signing you in…</h1>
             <p id="status" class="muted">Talking to Jellyfin.</p>
             <p id="error" class="notice bad" hidden></p>
+            <p id="pending" class="notice info" hidden></p>
             <noscript><p>JavaScript is required to finish signing in.</p></noscript>
             </main>
             <iframe id="jf" sandbox="allow-same-origin allow-scripts allow-forms" style="position:absolute;width:0;height:0;border:0" title="Jellyfin"></iframe>
@@ -196,6 +197,15 @@ public static class Pages
 
                     let data = null;
                     try { data = await response.json(); } catch (e) { /* handled below */ }
+                    if (response.ok && data && data.pending) {
+                        statusEl.hidden = true;
+                        errorEl.hidden = true;
+                        document.getElementById('title').textContent = 'Waiting for approval';
+                        const pendingEl = document.getElementById('pending');
+                        pendingEl.hidden = false;
+                        pendingEl.textContent = data.message || 'Your sign-in is waiting for the server owner to approve it.';
+                        return;
+                    }
                     if (!response.ok || !data || !data.accessToken) {
                         showError((data && data.message) || 'Sign-in failed. Please try again.');
                         return;

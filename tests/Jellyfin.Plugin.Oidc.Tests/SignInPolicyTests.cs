@@ -19,6 +19,7 @@ public class SignInPolicyTests
         string[]? allowed = null,
         string[]? admins = null,
         bool allowCreate = false,
+        FirstSignInMode mode = FirstSignInMode.TrustUsername,
         IdentityLinkState link = IdentityLinkState.FirstSignIn,
         ExistingUser? existing = null,
         bool exists = true) => new()
@@ -31,6 +32,7 @@ public class SignInPolicyTests
             AllowedGroups = allowed ?? Allowed,
             AdminGroups = admins ?? Admins,
             AllowCreateUsers = allowCreate,
+            FirstSignInMode = mode,
             Link = link,
             ExistingUser = exists ? existing ?? new ExistingUser(username ?? "alice", false, false) : null,
         };
@@ -304,6 +306,149 @@ public class SignInPolicyTests
             exists: false));
 
         Assert.False(decision.Allowed);
+        Assert.Equal(RefusalReason.LinkedUserMissing, decision.Reason);
+    }
+
+    // ------------------------------------------------------- admin approval mode
+
+    [Fact]
+    public void Approval_mode_makes_an_unlinked_identity_pending()
+    {
+        var decision = SignInPolicy.Evaluate(Request(mode: FirstSignInMode.AdminApproval));
+
+        Assert.False(decision.Allowed);
+        Assert.True(decision.PendingApproval);
+        Assert.Equal(RefusalReason.None, decision.Reason);
+        Assert.False(decision.LinkIdentity);
+        Assert.False(decision.CreateUser);
+        Assert.False(decision.GrantAdmin);
+    }
+
+    [Fact]
+    public void Approval_mode_never_auto_links_an_administrator()
+    {
+        // The rename attack on an admin account only creates a request; an
+        // administrator must approve it explicitly.
+        var decision = SignInPolicy.Evaluate(Request(
+            username: "boss",
+            mode: FirstSignInMode.AdminApproval,
+            existing: new ExistingUser("boss", false, true)));
+
+        Assert.False(decision.Allowed);
+        Assert.True(decision.PendingApproval);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Approval_mode_still_refuses_a_wrong_group()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            groups: new[] { "outsiders" },
+            mode: FirstSignInMode.AdminApproval));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.Equal(RefusalReason.NotInAllowedGroup, decision.Reason);
+    }
+
+    [Fact]
+    public void Approval_mode_still_refuses_a_disabled_user()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            existing: new ExistingUser("alice", true, false)));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.Equal(RefusalReason.UserDisabled, decision.Reason);
+    }
+
+    [Fact]
+    public void Approval_mode_still_refuses_an_unknown_user_when_creation_is_off()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            exists: false));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.Equal(RefusalReason.UserNotFound, decision.Reason);
+    }
+
+    [Fact]
+    public void Approval_mode_makes_a_new_username_pending_when_creation_is_on()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            allowCreate: true,
+            exists: false));
+
+        Assert.False(decision.Allowed);
+        Assert.True(decision.PendingApproval);
+        Assert.False(decision.CreateUser);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Approval_mode_still_refuses_an_unverified_email()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            emailVerified: false,
+            mode: FirstSignInMode.AdminApproval));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.Equal(RefusalReason.EmailNotVerified, decision.Reason);
+    }
+
+    [Fact]
+    public void Approval_mode_still_refuses_a_username_linked_to_another_identity()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            link: IdentityLinkState.UsernameLinkedElsewhere));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.Equal(RefusalReason.UsernameLinkedToAnotherAccount, decision.Reason);
+    }
+
+    [Fact]
+    public void Approval_mode_lets_a_linked_user_sign_in_normally()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            link: IdentityLinkState.Linked,
+            existing: new ExistingUser("alice", false, false)));
+
+        Assert.True(decision.Allowed);
+        Assert.False(decision.PendingApproval);
+        Assert.False(decision.LinkIdentity);
+    }
+
+    [Fact]
+    public void Approval_mode_grants_admin_to_a_linked_admin_group_member()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            groups: new[] { "media-users", "admins" },
+            mode: FirstSignInMode.AdminApproval,
+            link: IdentityLinkState.Linked,
+            existing: new ExistingUser("carol", false, false)));
+
+        Assert.True(decision.Allowed);
+        Assert.True(decision.GrantAdmin);
+    }
+
+    [Fact]
+    public void Approval_mode_refuses_when_the_linked_user_was_deleted()
+    {
+        var decision = SignInPolicy.Evaluate(Request(
+            mode: FirstSignInMode.AdminApproval,
+            link: IdentityLinkState.LinkedUserMissing,
+            exists: false));
+
+        Assert.False(decision.Allowed);
+        Assert.False(decision.PendingApproval);
         Assert.Equal(RefusalReason.LinkedUserMissing, decision.Reason);
     }
 }

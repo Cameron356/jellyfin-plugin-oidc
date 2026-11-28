@@ -109,4 +109,42 @@ public class RateLimiterTests
         // of keys instead of growing with every key ever seen.
         Assert.True(limiter.KeyCount < 200, "keys: " + limiter.KeyCount);
     }
+
+    [Fact]
+    public void Sweep_keeps_newer_hits_after_the_oldest_expires()
+    {
+        // Regression: the sweep must not throw away live hits just because the
+        // oldest hit in the queue has left the window. Dropping the key would
+        // reset the attacker's budget early.
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(3, TimeSpan.FromMinutes(10), () => now);
+
+        Assert.True(limiter.TryAcquire("attacker"));
+        now = now.AddMinutes(9);
+        Assert.True(limiter.TryAcquire("attacker"));
+
+        now = now.AddMinutes(1.5);
+        Assert.Equal(0, limiter.Sweep());
+        Assert.Equal(1, limiter.KeyCount);
+        Assert.Equal(1, limiter.Count("attacker"));
+
+        Assert.True(limiter.TryAcquire("attacker"));
+        Assert.True(limiter.TryAcquire("attacker"));
+        Assert.False(limiter.TryAcquire("attacker"));
+    }
+
+    [Fact]
+    public void A_key_is_removed_once_all_of_its_hits_expire()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var limiter = new RateLimiter(3, TimeSpan.FromMinutes(10), () => now);
+
+        Assert.True(limiter.TryAcquire("attacker"));
+        now = now.AddMinutes(9);
+        Assert.True(limiter.TryAcquire("attacker"));
+
+        now = now.AddMinutes(11);
+        Assert.Equal(1, limiter.Sweep());
+        Assert.Equal(0, limiter.KeyCount);
+    }
 }

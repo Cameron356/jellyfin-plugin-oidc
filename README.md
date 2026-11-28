@@ -10,6 +10,8 @@ does much less:
 
 * one provider, configured in the admin dashboard;
 * accounts bound to the provider's immutable subject (`sub`), not to a username that can be changed;
+* a new identity waits for an administrator to choose the Jellyfin account (the default), so a renamed
+  provider account cannot claim somebody else's Jellyfin user;
 * existing Jellyfin accounts only, unless account creation is explicitly enabled;
 * admin can be granted by group, never taken away;
 * no SAML, no account merging, no folders/Live TV policy rewriting.
@@ -61,10 +63,11 @@ The redirect URI to register at your provider is:
 | Allowed groups | empty | **Empty refuses everybody**, it does not mean "everyone". |
 | Admin groups | empty | Members are granted the administrator flag. Nobody is ever demoted. |
 | Login button text | `Sign in with single sign-on` | Used in the documented link snippet and the TV page. |
+| First sign-in | **admin approval** | What happens when an identity has no stored link. See [Account binding](#account-binding). |
 | Allow creating new users | off | When off, unknown usernames are refused and logged. |
 | Require verified email | on | A missing or `false` `email_verified` claim refuses the sign-in. |
 | Allow insecure cookies | off | Testing only: lets the TV-link cookies work over plain HTTP. |
-| Public base URL override | empty | Only for reverse proxies that change the scheme/host. |
+| Public base URL | **required** | The public Jellyfin URL. Sign-in cannot start until it is set; see [Deployment notes](#deployment-notes). |
 
 Group names are compared case-insensitively.
 
@@ -74,28 +77,54 @@ A Jellyfin account is bound to a provider identity: the issuer plus the `sub`
 claim. The binding is stored in `account-links.json` next to the plugin settings
 and is what decides who you are on every later sign-in.
 
-1. **First sign-in.** There is no binding yet, so the username claim is matched
-   case-insensitively against the existing Jellyfin users. If it matches, the
-   binding is created and that is the last time the username matters.
-2. **Every later sign-in.** Only the binding is used. The username claim is
-   ignored, so renaming the account at the provider keeps the same Jellyfin
-   account and can never move a sign-in to a different one.
-3. **Refusals.** A first-time identity whose username matches a Jellyfin account
-   that is already bound to a different identity is refused ("already linked to
-   a different sign-in"). A first-time identity that matches an account which is
-   already an administrator is refused unless it is also in an admin group, so
-   renaming yourself to the admin's username cannot take that account over. A
-   binding whose Jellyfin user no longer exists is refused rather than re-matched.
-4. **Changing provider accounts.** If someone really gets a new provider
-   identity, an administrator removes the old binding in
-   **Dashboard → Plugins → Single sign-on (OIDC) → Linked accounts** and the
-   next sign-in makes a new one. Accounts are never merged or renamed.
+Every later sign-in uses only the binding. The username claim is ignored, so
+renaming the account at the provider keeps the same Jellyfin account and can
+never move a sign-in to a different one.
+
+### First sign-in: two modes
+
+The **First sign-in** setting decides what happens when an identity has no
+binding yet.
+
+**Admin approval (default, recommended).** Nothing is signed in or linked. The
+plugin runs the group, e-mail and account checks, then records a pending request
+(provider username, e-mail, groups, subject and time) and shows *"Your sign-in is
+waiting for the server owner to approve it."* The administrator sees the request
+under **Dashboard → Plugins → Single sign-on (OIDC) → Pending sign-in requests**,
+picks the Jellyfin user (the case-insensitive username match is pre-selected when
+there is one) and approves or rejects it. Approving creates the binding; the
+person then signs in again and is in. Nothing is linked without that click, so an
+attacker who renames their provider account to another person's name only creates
+a request that the administrator can see and refuse.
+
+**Trust the username claim (unsafe).** The older behaviour: the username claim
+is matched case-insensitively against Jellyfin users and the binding is created
+automatically. A first-time identity that matches an existing administrator is
+refused unless it is also in an admin group. Use this only when the provider does
+not let users change their own username. The configuration page shows a warning
+while it is selected.
+
+Both modes share the same refusals: not in an allowed group, `email_verified`
+false or missing, a disabled account, an unknown user with creation off, or a
+username that is already bound to a different identity. These are refused before
+anything is recorded, so refused people never fill the queue.
+
+### Managing bindings
+
+* **Approve / reject** pending requests on the plugin page. Requests are kept in
+  memory, capped at 100 (the oldest is dropped), and a repeated sign-in from the
+  same identity refreshes its one request instead of adding duplicates.
+* **Add a link** directly on the plugin page (issuer defaults to the configured
+  one) to pre-link accounts in bulk before anyone signs in.
+* **Unlink** on the Linked accounts table removes a binding. The account is then
+  unlinked: in admin-approval mode it is not claimable by name again, it needs a
+  new approval or a direct link. Account links are never merged or renamed.
 
 Why the extra work: a `preferred_username` (or email) claim is under the user's
 control at many providers. Anyone who can rename their account to `admin` could
 otherwise be matched onto the Jellyfin administrator's account. The `sub` claim
 is immutable and is issued by the provider, so it identifies a person rather
-than a name.
+than a name. Admin approval keeps even the first sign-in from trusting a name.
 
 ## What happens on sign-in
 
@@ -104,11 +133,11 @@ than a name.
 3. The token exchange validates the ID token: **signature via JWKS**, issuer, audience, expiry and nonce.
 4. `email_verified: false` is refused. A missing claim is refused too unless **Require verified email** is
    turned off.
-5. The identity (`iss` + `sub`) is looked up in the account links. With no link, the username must match an
-   existing Jellyfin user (12.2's normalized, case-insensitive lookup) and the link is created. With account
-   creation off, no match means a refusal and a log entry. Accounts are never renamed, merged or silently
-   relinked.
-6. Disabled accounts stay refused.
+5. The identity (`iss` + `sub`) is looked up in the account links. With no link, the first-sign-in mode
+   applies: by default a pending request is recorded and the page says the sign-in is waiting for the server
+   owner, with no session and no link. In trust-username mode the username is matched (12.2's normalized,
+   case-insensitive lookup) and the link is created. Accounts are never renamed, merged or silently relinked.
+6. Disabled accounts stay refused, and so does a username that is already bound to a different identity.
 7. If a group matches an admin group, the administrator flag is set. If not, the flag is left exactly as it
    is – never granted, never removed. A user created by this sign-in is never granted administrator in the
    same request.
@@ -143,9 +172,11 @@ plain-HTTP test servers.
 
 * **HTTPS:** the plugin sets `Secure` on both of its cookies unconditionally. `Request.IsHttps` is not
   consulted, because behind a TLS-terminating proxy Jellyfin often sees plain HTTP.
-* **Reverse proxy:** if Jellyfin sees a different scheme/host than users do, set **Public base URL override**
-  so the redirect URI is correct. Make sure Jellyfin knows its proxies (`KnownProxies`) so forwarded headers
-  and real client IPs (which the rate limits use) work.
+* **Public base URL is required.** Set it to the URL users open (for example `https://jellyfin.example.com`).
+  The redirect URI is `<public base URL>/sso/callback`, and sign-in refuses to start while the setting is
+  empty. It is never built from the request's `Host` header, which a client can influence. Behind a reverse
+  proxy, also make sure Jellyfin knows its proxies (`KnownProxies`) so forwarded headers and real client IPs
+  (which the rate limits use) work.
 * **Cookie signing key:** generated on first use at
   `<jellyfin-config>/plugins/configurations/oidc/cookie-signing.key` (0600). Back it up with the config or
   expect TV-link sessions to be invalid after a restore.
@@ -153,8 +184,9 @@ plain-HTTP test servers.
   through a temporary file and renamed into place. Back it up with the config: losing it means every user
   matches by username once more. A file that cannot be read is set aside as `.bad` and reported on the
   admin page instead of being silently replaced.
-* **In-memory state:** pending logins (capped, oldest are swept), rate-limit counters and the recent-activity
-  list live in memory. A restart clears them; nothing else is lost.
+* **In-memory state:** pending logins, pending first-sign-in requests (capped at 100, oldest dropped),
+  rate-limit counters and the recent-activity list live in memory. A restart clears them; links and settings
+  are on disk.
 * **One provider per server.** Several providers would need a provider selector and separate settings.
 
 ## Limitations
@@ -179,15 +211,17 @@ dotnet test  tests/Jellyfin.Plugin.Oidc.Tests -c Release
 dotnet publish src/Jellyfin.Plugin.Oidc -c Release -o publish
 ```
 
-The unit tests cover the policy rules (including the identity binding rules), claim parsing, the account link
-store, the signed-cookie/CSRF service, rate limiting and its sweep, the login-state store cap, log-safe text,
-return-URL validation and page encoding, and ID-token validation (signature, issuer, audience, expiry,
-tampering).
+The unit tests cover the policy rules (including both first-sign-in modes and the identity binding rules),
+claim parsing, the account link store, the pending-request store (cap, de-duplication, cleaning), the
+signed-cookie/CSRF service, constant-time comparison, rate limiting and its sweep, the login-state store cap,
+log-safe text, return-URL validation and page encoding, and ID-token validation (signature, issuer, audience,
+expiry, tampering).
 
 End-to-end tests start a throwaway Jellyfin 12.2 and a mock OIDC provider on a private Docker network,
-publish Jellyfin on 127.0.0.1 only, and remove everything afterwards. They include the rename attack: one
-issuer serves several stable subjects, and a subject that changes its `preferred_username` must stay on its
-own Jellyfin account.
+publish Jellyfin on 127.0.0.1 only, and remove everything afterwards. They include the rename attack in both
+modes: a subject that changes its `preferred_username` must stay on its own Jellyfin account, and in admin-
+approval mode a fresh identity only creates a pending request, which an administrator then approves (or the
+request is rejected), after which the sign-in works.
 
 ```
 PUBLISH_DIR=$PWD/publish tests/e2e/run.sh

@@ -5,10 +5,14 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Oidc.Auth;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -25,6 +29,7 @@ public class AdminController : ControllerBase
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IUserManager _users;
     private readonly AccountLinkStore _links;
+    private readonly PendingRequestStore _pending;
     private readonly AuditLog _audit;
     private readonly ILogger<AdminController> _log;
 
@@ -34,18 +39,21 @@ public class AdminController : ControllerBase
     /// <param name="httpClientFactory">HTTP client factory.</param>
     /// <param name="users">Jellyfin user manager (for link display).</param>
     /// <param name="links">Issuer+subject link store.</param>
+    /// <param name="pending">Pending approval requests.</param>
     /// <param name="audit">Audit log.</param>
     /// <param name="log">Logger.</param>
     public AdminController(
         IHttpClientFactory httpClientFactory,
         IUserManager users,
         AccountLinkStore links,
+        PendingRequestStore pending,
         AuditLog audit,
         ILogger<AdminController> log)
     {
         _httpClientFactory = httpClientFactory;
         _users = users;
         _links = links;
+        _pending = pending;
         _audit = audit;
         _log = log;
     }
@@ -75,6 +83,9 @@ public class AdminController : ControllerBase
             allowedGroups = config.AllowedGroups,
             adminGroups = config.AdminGroups,
             buttonText = config.ButtonText,
+            firstSignInMode = config.FirstSignInMode == FirstSignInMode.TrustUsername
+                ? "trust-username"
+                : "admin-approval",
             allowCreatingNewUsers = config.AllowCreatingNewUsers,
             requireVerifiedEmail = config.RequireVerifiedEmail,
             allowInsecureCookies = config.AllowInsecureCookies,
@@ -138,6 +149,22 @@ public class AdminController : ControllerBase
         }
 
         var current = plugin.Configuration;
+        var firstSignInMode = current.FirstSignInMode;
+        if (!string.IsNullOrWhiteSpace(request.FirstSignInMode))
+        {
+            switch (request.FirstSignInMode.Trim().ToLowerInvariant())
+            {
+                case "admin-approval":
+                    firstSignInMode = FirstSignInMode.AdminApproval;
+                    break;
+                case "trust-username":
+                    firstSignInMode = FirstSignInMode.TrustUsername;
+                    break;
+                default:
+                    return BadRequest(new { message = "Unknown first sign-in mode." });
+            }
+        }
+
         var config = new PluginConfiguration
         {
             Issuer = issuer,
@@ -154,6 +181,7 @@ public class AdminController : ControllerBase
             ButtonText = string.IsNullOrWhiteSpace(request.ButtonText)
                 ? "Sign in with single sign-on"
                 : request.ButtonText.Trim(),
+            FirstSignInMode = firstSignInMode,
             AllowCreatingNewUsers = request.AllowCreatingNewUsers,
             RequireVerifiedEmail = request.RequireVerifiedEmail ?? current.RequireVerifiedEmail,
             AllowInsecureCookies = request.AllowInsecureCookies ?? false,
@@ -181,6 +209,19 @@ public class AdminController : ControllerBase
         if (config.AllowInsecureCookies)
         {
             warnings.Add("Insecure cookies are enabled: only use this on a plain-HTTP test server.");
+        }
+
+        if (config.FirstSignInMode == FirstSignInMode.TrustUsername)
+        {
+            warnings.Add(
+                "Trusting the username claim can let someone take over another account: anyone who can rename "
+                + "their provider account to another user's name is signed in as that user. Use admin approval "
+                + "unless your provider does not let users change their own username.");
+        }
+
+        if (string.IsNullOrWhiteSpace(config.PublicBaseUrl))
+        {
+            warnings.Add("Sign-in cannot start until the public base URL is set.");
         }
 
         return new JsonResult(new { saved = true, warnings });
@@ -229,6 +270,13 @@ public class AdminController : ControllerBase
                 warning = $"The discovery document says the issuer is '{discoveredIssuer}', which does not match '{issuer}'.";
             }
 
+            var scopesSupported = root.TryGetProperty("scopes_supported", out var scopes) && scopes.ValueKind == JsonValueKind.Array
+                ? scopes.EnumerateArray().Select(s => s.GetString()).OfType<string>().ToArray()
+                : Array.Empty<string>();
+            var claimsSupported = root.TryGetProperty("claims_supported", out var claims) && claims.ValueKind == JsonValueKind.Array
+                ? claims.EnumerateArray().Select(s => s.GetString()).OfType<string>().ToArray()
+                : Array.Empty<string>();
+
             return new JsonResult(new
             {
                 ok = true,
@@ -237,9 +285,9 @@ public class AdminController : ControllerBase
                 tokenEndpoint = Read("token_endpoint"),
                 jwksUri = Read("jwks_uri"),
                 userinfoEndpoint = Read("userinfo_endpoint"),
-                scopesSupported = root.TryGetProperty("scopes_supported", out var scopes) && scopes.ValueKind == JsonValueKind.Array
-                    ? scopes.EnumerateArray().Select(s => s.GetString()).ToArray()
-                    : Array.Empty<string>(),
+                scopesSupported,
+                claimsSupported,
+                advertisesEmailVerified = claimsSupported.Contains("email_verified", StringComparer.OrdinalIgnoreCase),
                 warning,
             });
         }
@@ -296,10 +344,27 @@ public class AdminController : ControllerBase
             return BadRequest(new { message = "An issuer and a subject are required." });
         }
 
-        var removed = _links.Unlink(request.Issuer.Trim(), request.Subject.Trim());
+        // Links are stored under the normalized issuer (trimmed, no trailing
+        // slash). Normalize here too, or a trailing slash silently no-ops while
+        // the binding stays in force.
+        var issuer = OidcOptionsFactory.NormalizeIssuer(request.Issuer);
+        if (issuer.Length == 0)
+        {
+            return BadRequest(new { message = "An issuer is required." });
+        }
+
+        var removed = _links.Unlink(issuer, request.Subject.Trim());
         if (removed is null)
         {
-            return new JsonResult(new { removed = false });
+            return new JsonResult(new
+            {
+                removed = false,
+                reason = "not-found",
+                message = "No link exists for that issuer and subject.",
+            })
+            {
+                StatusCode = StatusCodes.Status404NotFound,
+            };
         }
 
         _audit.Add("account-unlinked", SafeText.Clean(removed.Username), null);
@@ -308,6 +373,307 @@ public class AdminController : ControllerBase
             SafeText.Clean(removed.Username),
             removed.Issuer);
         return new JsonResult(new { removed = true });
+    }
+
+    /// <summary>
+    /// Lists the Jellyfin users an administrator can link an identity to.
+    /// </summary>
+    /// <returns>Id, name and flags for every user.</returns>
+    [HttpGet("users")]
+    public ActionResult GetUsers()
+    {
+        var users = _users.GetUsers()
+            .OrderBy(user => user.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(user => new
+            {
+                id = user.Id,
+                username = user.Username,
+                isAdministrator = user.HasPermission(PermissionKind.IsAdministrator),
+                isDisabled = user.HasPermission(PermissionKind.IsDisabled),
+            })
+            .ToArray();
+
+        return new JsonResult(new { users });
+    }
+
+    /// <summary>
+    /// Lists the first sign-ins that are waiting for an administrator to choose
+    /// the Jellyfin account. Nothing in this list has been linked or signed in.
+    /// </summary>
+    /// <returns>The pending requests, newest first.</returns>
+    [HttpGet("pending")]
+    public ActionResult GetPending()
+    {
+        var rows = _pending.All().Select(entry =>
+        {
+            User? suggested = entry.SuggestedUserId is Guid id ? _users.GetUserById(id) : null;
+            var suggestedLinked = entry.SuggestedUserId is Guid linkedId
+                && _links.FindForUser(entry.Issuer, linkedId) is not null;
+            return new
+            {
+                id = entry.Id,
+                issuer = entry.Issuer,
+                subject = entry.Subject,
+                username = entry.Username,
+                email = entry.Email,
+                emailVerified = entry.EmailVerified,
+                groups = entry.Groups,
+                createdAt = entry.CreatedAt,
+                suggestedUserId = entry.SuggestedUserId,
+                suggestedUsername = suggested?.Username ?? entry.SuggestedUsername,
+                suggestedUserExists = suggested is not null,
+                suggestedUserIsAdministrator = suggested?.HasPermission(PermissionKind.IsAdministrator) ?? false,
+                suggestedUserIsDisabled = suggested?.HasPermission(PermissionKind.IsDisabled) ?? false,
+                suggestedUserIsLinked = suggestedLinked,
+            };
+        }).ToArray();
+
+        return new JsonResult(new { pending = rows, capacity = _pending.Capacity });
+    }
+
+    /// <summary>
+    /// Approves a pending first sign-in: links the provider identity to a
+    /// Jellyfin user (or creates one, when that is enabled).
+    /// </summary>
+    /// <param name="request">The request id and the chosen account.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Whether the link was made.</returns>
+    [HttpPost("pending/approve")]
+    public async Task<ActionResult> ApprovePending([FromBody] ApproveRequest request, CancellationToken cancellationToken)
+    {
+        if (request is null || request.Id is null || request.Id == Guid.Empty)
+        {
+            return BadRequest(new { approved = false, reason = "bad-request", message = "A request id is required." });
+        }
+
+        var entry = _pending.Find(request.Id.Value);
+        if (entry is null)
+        {
+            return new JsonResult(new
+            {
+                approved = false,
+                reason = "not-found",
+                message = "That request is no longer waiting.",
+            })
+            {
+                StatusCode = StatusCodes.Status404NotFound,
+            };
+        }
+
+        var plugin = OidcPlugin.Instance;
+        if (plugin is null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Plugin is not loaded." });
+        }
+
+        User? user = null;
+        if (request.UserId is Guid userId && userId != Guid.Empty)
+        {
+            user = _users.GetUserById(userId);
+            if (user is null)
+            {
+                return Conflict(new
+                {
+                    approved = false,
+                    reason = "user-not-found",
+                    message = "That Jellyfin user does not exist.",
+                });
+            }
+
+            if (user.HasPermission(PermissionKind.IsDisabled))
+            {
+                return Conflict(new
+                {
+                    approved = false,
+                    reason = "user-disabled",
+                    message = "That Jellyfin account is disabled. Enable it first, or choose another one.",
+                });
+            }
+        }
+        else if (request.CreateUser)
+        {
+            if (!plugin.Configuration.AllowCreatingNewUsers)
+            {
+                return BadRequest(new
+                {
+                    approved = false,
+                    reason = "creating-disabled",
+                    message = "Creating new Jellyfin users is turned off in the settings.",
+                });
+            }
+
+            var name = SafeText.Clean(entry.Username, 128);
+            if (string.IsNullOrEmpty(name) || name == "(no username)")
+            {
+                return BadRequest(new
+                {
+                    approved = false,
+                    reason = "no-username",
+                    message = "This request has no username to create an account from. Choose an existing user.",
+                });
+            }
+
+            if (_users.GetUserByName(name) is not null)
+            {
+                return Conflict(new
+                {
+                    approved = false,
+                    reason = "username-taken",
+                    message = "A Jellyfin user with that name now exists. Choose it instead.",
+                });
+            }
+
+            user = await _users.CreateUserAsync(name).ConfigureAwait(false);
+            _audit.Add("user-created", SafeText.Clean(user.Username), "approval");
+            _log.LogInformation("OIDC approval created Jellyfin user {User}", SafeText.Clean(user.Username));
+        }
+        else
+        {
+            return BadRequest(new
+            {
+                approved = false,
+                reason = "no-user",
+                message = "Choose a Jellyfin user or ask to create one.",
+            });
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var linkResult = _links.Link(entry.Issuer, entry.Subject, user.Id, user.Username);
+        if (linkResult is AccountLinkResult.UserLinkedToOtherSubject or AccountLinkResult.SubjectLinkedToOtherUser)
+        {
+            return Conflict(new
+            {
+                approved = false,
+                reason = "already-linked",
+                message = "That Jellyfin account is already linked to a different sign-in.",
+            });
+        }
+
+        _pending.TryRemove(entry.Id, out _);
+        _audit.Add("approval-approved", SafeText.Clean(user.Username), null);
+        _log.LogInformation(
+            "OIDC administrator approved the pending sign-in for {User}",
+            SafeText.Clean(user.Username));
+
+        return new JsonResult(new { approved = true, userId = user.Id, username = user.Username });
+    }
+
+    /// <summary>
+    /// Rejects a pending first sign-in. Nothing is linked.
+    /// </summary>
+    /// <param name="request">The request id.</param>
+    /// <returns>Whether a request was removed.</returns>
+    [HttpPost("pending/reject")]
+    public ActionResult RejectPending([FromBody] RejectRequest request)
+    {
+        if (request is null || request.Id is null || request.Id == Guid.Empty)
+        {
+            return BadRequest(new { rejected = false, message = "A request id is required." });
+        }
+
+        if (!_pending.TryRemove(request.Id.Value, out var entry) || entry is null)
+        {
+            return new JsonResult(new
+            {
+                rejected = false,
+                reason = "not-found",
+                message = "That request is no longer waiting.",
+            })
+            {
+                StatusCode = StatusCodes.Status404NotFound,
+            };
+        }
+
+        _audit.Add("approval-rejected", SafeText.Clean(entry.Username), null);
+        _log.LogInformation(
+            "OIDC administrator rejected the pending sign-in for {User}",
+            SafeText.Clean(entry.Username));
+
+        return new JsonResult(new { rejected = true });
+    }
+
+    /// <summary>
+    /// Adds a link directly, so an administrator can pre-link accounts in bulk
+    /// without waiting for each person's first sign-in.
+    /// </summary>
+    /// <param name="request">The issuer (optional), subject and Jellyfin user.</param>
+    /// <returns>Whether the link was made.</returns>
+    [HttpPost("link")]
+    public ActionResult AddLink([FromBody] AddLinkRequest request)
+    {
+        var plugin = OidcPlugin.Instance;
+        if (plugin is null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Plugin is not loaded." });
+        }
+
+        if (request is null
+            || string.IsNullOrWhiteSpace(request.Subject)
+            || request.UserId is null
+            || request.UserId == Guid.Empty)
+        {
+            return BadRequest(new { linked = false, message = "A subject and a Jellyfin user are required." });
+        }
+
+        var issuer = OidcOptionsFactory.NormalizeIssuer(
+            string.IsNullOrWhiteSpace(request.Issuer) ? plugin.Configuration.Issuer : request.Issuer);
+        try
+        {
+            OidcOptionsFactory.ValidateIssuer(issuer);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { linked = false, message = ex.Message });
+        }
+
+        var subject = SafeText.Clean(request.Subject, 512);
+        if (string.IsNullOrEmpty(subject))
+        {
+            return BadRequest(new { linked = false, message = "A subject is required." });
+        }
+
+        var user = _users.GetUserById(request.UserId.Value);
+        if (user is null)
+        {
+            return new JsonResult(new
+            {
+                linked = false,
+                reason = "user-not-found",
+                message = "That Jellyfin user does not exist.",
+            })
+            {
+                StatusCode = StatusCodes.Status404NotFound,
+            };
+        }
+
+        var result = _links.Link(issuer, subject, user.Id, user.Username);
+        if (result is AccountLinkResult.UserLinkedToOtherSubject or AccountLinkResult.SubjectLinkedToOtherUser)
+        {
+            return Conflict(new
+            {
+                linked = false,
+                reason = "already-linked",
+                message = "That account or identity is already linked to a different one.",
+            });
+        }
+
+        if (result == AccountLinkResult.Linked)
+        {
+            _audit.Add("link-added", SafeText.Clean(user.Username), null);
+            _log.LogInformation(
+                "OIDC administrator linked {User} to a provider identity",
+                SafeText.Clean(user.Username));
+        }
+
+        return new JsonResult(new
+        {
+            linked = true,
+            issuer,
+            userId = user.Id,
+            username = user.Username,
+            alreadyLinked = result == AccountLinkResult.AlreadyLinked,
+        });
     }
 
     /// <summary>
@@ -365,6 +731,12 @@ public class AdminController : ControllerBase
         /// <summary>Gets or sets the button text.</summary>
         public string? ButtonText { get; set; }
 
+        /// <summary>
+        /// Gets or sets the first sign-in mode: <c>admin-approval</c> or
+        /// <c>trust-username</c>. Null keeps the current value.
+        /// </summary>
+        public string? FirstSignInMode { get; set; }
+
         /// <summary>Gets or sets a value indicating whether new users may be created.</summary>
         public bool AllowCreatingNewUsers { get; set; }
 
@@ -379,6 +751,45 @@ public class AdminController : ControllerBase
 
         /// <summary>Gets or sets the public base URL override.</summary>
         public string? PublicBaseUrl { get; set; }
+    }
+
+    /// <summary>
+    /// A pending-request approval.
+    /// </summary>
+    public sealed class ApproveRequest
+    {
+        /// <summary>Gets or sets the pending request id.</summary>
+        public Guid? Id { get; set; }
+
+        /// <summary>Gets or sets the Jellyfin user to link.</summary>
+        public Guid? UserId { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to create a user from the username claim.</summary>
+        public bool CreateUser { get; set; }
+    }
+
+    /// <summary>
+    /// A pending-request rejection.
+    /// </summary>
+    public sealed class RejectRequest
+    {
+        /// <summary>Gets or sets the pending request id.</summary>
+        public Guid? Id { get; set; }
+    }
+
+    /// <summary>
+    /// A direct link request.
+    /// </summary>
+    public sealed class AddLinkRequest
+    {
+        /// <summary>Gets or sets the issuer (empty uses the configured issuer).</summary>
+        public string? Issuer { get; set; }
+
+        /// <summary>Gets or sets the provider's subject identifier.</summary>
+        public string? Subject { get; set; }
+
+        /// <summary>Gets or sets the Jellyfin user id.</summary>
+        public Guid? UserId { get; set; }
     }
 
     /// <summary>

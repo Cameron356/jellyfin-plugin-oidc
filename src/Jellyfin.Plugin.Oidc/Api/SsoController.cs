@@ -7,10 +7,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using Duende.IdentityModel.Client;
 using Duende.IdentityModel.OidcClient;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.Oidc.Auth;
 using Jellyfin.Plugin.Oidc.Web;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Authentication;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.QuickConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
@@ -38,6 +42,7 @@ public class SsoController : ControllerBase
     private readonly SignInRateLimits _signInRateLimits;
     private readonly SignInService _signIn;
     private readonly IQuickConnect _quickConnect;
+    private readonly IUserManager _users;
     private readonly AuditLog _audit;
     private readonly ILogger<SsoController> _log;
 
@@ -50,6 +55,7 @@ public class SsoController : ControllerBase
     /// <param name="signInRateLimits">Sign-in start rate limits.</param>
     /// <param name="signIn">Sign-in policy service.</param>
     /// <param name="quickConnect">Quick Connect service.</param>
+    /// <param name="users">Jellyfin user manager (TV-link session re-checks).</param>
     /// <param name="audit">Audit log.</param>
     /// <param name="log">Logger.</param>
     public SsoController(
@@ -59,6 +65,7 @@ public class SsoController : ControllerBase
         SignInRateLimits signInRateLimits,
         SignInService signIn,
         IQuickConnect quickConnect,
+        IUserManager users,
         AuditLog audit,
         ILogger<SsoController> log)
     {
@@ -68,6 +75,7 @@ public class SsoController : ControllerBase
         _signInRateLimits = signInRateLimits;
         _signIn = signIn;
         _quickConnect = quickConnect;
+        _users = users;
         _audit = audit;
         _log = log;
     }
@@ -100,6 +108,17 @@ public class SsoController : ControllerBase
             return Html(StatusCodes.Status503ServiceUnavailable, Pages.Message(
                 "Single sign-on is not set up",
                 "The server owner has not configured an identity provider yet."));
+        }
+
+        // The redirect URI must never be built from the request's Host header:
+        // that is attacker-influenced. Sign-in cannot start until the public
+        // base URL is set, and the message says so for the administrator.
+        if (string.IsNullOrWhiteSpace(configuration.PublicBaseUrl))
+        {
+            _log.LogWarning("OIDC start refused: the public base URL is not set");
+            return Html(StatusCodes.Status503ServiceUnavailable, Pages.Message(
+                "Single sign-on needs one more setting",
+                "The server owner must set the public base URL in the single sign-on settings before sign-in can start."));
         }
 
         var safeReturn = ReturnUrl.Normalize(returnUrl);
@@ -213,10 +232,17 @@ public class SsoController : ControllerBase
             return JsonError(StatusCodes.Status503ServiceUnavailable, "Single sign-on is not set up on this server.");
         }
 
+        if (string.IsNullOrWhiteSpace(configuration.PublicBaseUrl))
+        {
+            return JsonError(
+                StatusCodes.Status503ServiceUnavailable,
+                "The server owner must set the public base URL in the single sign-on settings before sign-in can finish.");
+        }
+
         var cookieHandle = Request.Cookies[LoginCookie];
         if (string.IsNullOrEmpty(request.Handle)
             || string.IsNullOrEmpty(cookieHandle)
-            || !string.Equals(request.Handle, cookieHandle, StringComparison.Ordinal))
+            || !Tokens.FixedTimeEquals(request.Handle, cookieHandle))
         {
             return JsonError(StatusCodes.Status400BadRequest, RefusalMessages.Friendly(RefusalReason.InvalidState));
         }
@@ -275,6 +301,7 @@ public class SsoController : ControllerBase
 
         var username = ClaimsReader.GetString(principal, configuration.UsernameClaim);
         var subject = ClaimsReader.GetString(principal, "sub");
+        var email = ClaimsReader.GetString(principal, "email");
         var groups = ClaimsReader.GetGroups(principal, configuration.GroupsClaim);
         var emailVerified = ClaimsReader.GetBoolean(principal, "email_verified");
 
@@ -293,6 +320,7 @@ public class SsoController : ControllerBase
                 {
                     username ??= ClaimsReader.GetString(userInfo.Claims, configuration.UsernameClaim);
                     subject ??= ClaimsReader.GetString(userInfo.Claims, "sub");
+                    email ??= ClaimsReader.GetString(userInfo.Claims, "email");
                     if (groups.Count == 0)
                     {
                         groups = ClaimsReader.GetGroups(userInfo.Claims, configuration.GroupsClaim);
@@ -311,6 +339,7 @@ public class SsoController : ControllerBase
             OidcOptionsFactory.NormalizeIssuer(configuration.Issuer),
             subject,
             username,
+            email,
             groups,
             emailVerified,
             SafeValue(request.DeviceId, Tokens.Random(12), 128),
@@ -320,6 +349,15 @@ public class SsoController : ControllerBase
             HttpContext.Connection.RemoteIpAddress?.ToString(),
             configuration,
             cancellationToken).ConfigureAwait(false);
+
+        if (outcome.Pending)
+        {
+            return new JsonResult(new
+            {
+                pending = true,
+                message = "Your sign-in is waiting for the server owner to approve it. You can try again once they have.",
+            });
+        }
 
         if (!outcome.Success || outcome.AuthenticationResult is null)
         {
@@ -490,8 +528,30 @@ public class SsoController : ControllerBase
         }
     }
 
-    private bool TryGetSession(out LinkSession session) =>
-        _sessionTokens.TryValidate(Request.Cookies[SessionCookie], DateTimeOffset.UtcNow, out session);
+    /// <summary>
+    /// Validates the signed TV-link cookie and re-reads the user: a cookie
+    /// minted before the account was disabled or deleted must stop working
+    /// immediately, not when its 15 minutes run out.
+    /// </summary>
+    /// <param name="session">The session when valid.</param>
+    /// <returns>True when the cookie is valid and the user may still act.</returns>
+    private bool TryGetSession(out LinkSession session)
+    {
+        if (!_sessionTokens.TryValidate(Request.Cookies[SessionCookie], DateTimeOffset.UtcNow, out session))
+        {
+            return false;
+        }
+
+        User? user = _users.GetUserById(session.UserId);
+        if (user is null || user.HasPermission(PermissionKind.IsDisabled))
+        {
+            return false;
+        }
+
+        // The cookie's username may be stale after a rename; use the live one.
+        session = session with { Username = user.Username };
+        return true;
+    }
 
     private bool AllowAttempt(LinkSession session, out string message)
     {
@@ -512,21 +572,24 @@ public class SsoController : ControllerBase
         return true;
     }
 
-    private string GetBaseUrl(PluginConfiguration configuration)
+    private static string GetBaseUrl(PluginConfiguration configuration)
     {
+        // Never fall back to Request.Host: it is attacker-influenced and becomes
+        // the redirect_uri sent to the provider. Callers refuse the request when
+        // this setting is empty.
         var configured = configuration.PublicBaseUrl?.Trim().TrimEnd('/');
-        if (!string.IsNullOrEmpty(configured))
+        if (string.IsNullOrEmpty(configured))
         {
-            if (!Uri.TryCreate(configured, UriKind.Absolute, out var uri)
-                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            {
-                throw new InvalidOperationException("The public base URL must be an absolute http(s) URL.");
-            }
-
-            return configured;
+            throw new InvalidOperationException("The public base URL is not set.");
         }
 
-        return $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
+        if (!Uri.TryCreate(configured, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException("The public base URL must be an absolute http(s) URL.");
+        }
+
+        return configured;
     }
 
     private string ClientIp() =>

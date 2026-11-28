@@ -20,6 +20,7 @@ public class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<LoginStateStore>();
         serviceCollection.AddSingleton<LinkRateLimits>();
         serviceCollection.AddSingleton<SignInRateLimits>();
+        serviceCollection.AddSingleton<PendingRequestStore>();
         serviceCollection.AddSingleton<SignInService>();
         serviceCollection.AddSingleton(sp =>
         {
