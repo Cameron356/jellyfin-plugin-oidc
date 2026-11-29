@@ -154,10 +154,31 @@ cp "$PUBLISH_DIR/Jellyfin.Plugin.Oidc.dll" \
    "$WORKDIR/jf/config/plugins/OIDC/"
 
 if [ -n "$FT_ZIP" ] && [ -f "$FT_ZIP" ]; then
-  mkdir -p "$WORKDIR/jf/config/plugins/FileTransformation"
+  mkdir -p "$WORKDIR/jf/config/plugins/FileTransformation" \
+    "$WORKDIR/jf/config/plugins/configurations"
   python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
     "$FT_ZIP" "$WORKDIR/jf/config/plugins/FileTransformation" || exit 3
-  echo "File Transformation installed in the throwaway server"
+  # A second registration for the same file, using the literal name, exactly as
+  # Media Bar, Plugin Pages and Home Screen Sections register it on the live
+  # server. File Transformation keys registrations by the pattern string and
+  # runs only the exact-key list for a request; a regex registration for the
+  # same file is ignored while that list exists. Without this competitor the
+  # throwaway server cannot catch that mistake (the live bug).
+  cat > "$WORKDIR/jf/config/plugins/configurations/Jellyfin.Plugin.FileTransformation.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <DebugLoggingState>Disabled</DebugLoggingState>
+  <Transformations>
+    <PluginDefinedTransformation>
+      <Id>11111111-2222-3333-4444-555555555555</Id>
+      <FilenamePattern>index.html</FilenamePattern>
+      <SearchText>&lt;/body&gt;</SearchText>
+      <ReplaceText>&lt;!-- ft-literal-index --&gt;&lt;/body&gt;</ReplaceText>
+    </PluginDefinedTransformation>
+  </Transformations>
+</PluginConfiguration>
+XML
+  echo "File Transformation installed in the throwaway server (with a literal index.html competitor)"
 else
   echo "FT_ZIP not set: File Transformation is absent (testing the graceful path)"
 fi
@@ -420,6 +441,11 @@ if [ -n "$FT_ZIP" ] && [ -f "$FT_ZIP" ]; then
   expect_eq "File Transformation is detected" "true" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.fileTransformationDetected')"
   expect_eq "the injection is registered" "true" "$(printf '%s' "$BUTTON_CONFIG" | jq -r '.loginButtonRegistered')"
   INDEX_WITH_BUTTON=$(curl -s "$JF/web/index.html")
+  # The competitor registration above must have run: it proves the request took
+  # File Transformation's exact-key path, which is the path that hid the live
+  # button. Our tag has to survive next to it.
+  expect_contains "a literal index.html transformation runs alongside ours" \
+    "$INDEX_WITH_BUTTON" "ft-literal-index"
   expect_contains "index.html loads the login script" "$INDEX_WITH_BUTTON" "/sso/login.js"
   expect_eq "the login script tag is added once" "1" \
     "$(printf '%s' "$INDEX_WITH_BUTTON" | grep -o "/sso/login.js" | wc -l | tr -d ' ')"

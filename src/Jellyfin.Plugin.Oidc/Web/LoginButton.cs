@@ -31,9 +31,15 @@ public static class LoginButton
 
     /// <summary>
     /// The served file the injection applies to. File Transformation matches
-    /// the path relative to <c>/web/</c>.
+    /// the path relative to <c>/web/</c>. This has to be the literal file name,
+    /// not a regex: File Transformation keys its registrations by the pattern
+    /// string, and when a request comes in it runs the list stored under the
+    /// exact path and only falls back to regex matching when no exact key
+    /// exists. Other plugins (Media Bar, Plugin Pages, Home Screen Sections)
+    /// register the literal <c>index.html</c>, so an anchored regex for the
+    /// same page is registered, logged, and then never called.
     /// </summary>
-    public const string FileNamePattern = "^index\\.html$";
+    public const string FileNamePattern = "index.html";
 
     /// <summary>
     /// The tag inserted before <c>&lt;/body&gt;</c>. The marker makes the

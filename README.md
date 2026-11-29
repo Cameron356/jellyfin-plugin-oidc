@@ -198,6 +198,11 @@ If the [File Transformation](https://github.com/IAmParadox27/jellyfin-plugin-fil
 (3.0.x, the supported plugin API) is installed, the OIDC plugin registers the transformation itself at startup
 and removes it again when the setting is turned off. Nothing is written to the web client's files.
 
+The registration uses the literal file name `index.html`, not a regex. File Transformation keys registrations
+by the pattern string and, for a request, runs the exact-name list and only falls back to regex patterns when
+there is no exact name. Other plugins (Media Bar, Plugin Pages, Home Screen Sections) register the literal
+`index.html`, so an anchored `^index\.html$` would be accepted, logged, and never called.
+
 If File Transformation is not installed, the page is served unchanged and the setting's status line says so.
 Either install File Transformation (then restart Jellyfin), or add the tag above to
 `<jellyfin>/jellyfin-web/index.html` just before `</body>` once, by hand. The script does nothing unless the

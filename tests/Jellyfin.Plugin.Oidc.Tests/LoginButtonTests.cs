@@ -8,6 +8,21 @@ public class LoginButtonTests
     private const string Page = "<!doctype html><html><body><div id=\"loginPage\"></div></body></html>";
 
     [Fact]
+    public void Registration_uses_the_literal_file_name_File_Transformation_keys_on()
+    {
+        // File Transformation 3.0.x stores registrations in a dictionary keyed
+        // by the pattern string. A request runs the list under the exact path
+        // and only falls back to regex keys when there is no exact entry. Any
+        // other plugin registering "index.html" (Media Bar, Plugin Pages, Home
+        // Screen Sections do) therefore hides a regex registration for the same
+        // page. The live server had exactly that: the regex was registered and
+        // logged, and the callback was never called.
+        Assert.Equal("index.html", LoginButton.FileNamePattern);
+        Assert.DoesNotContain("^", LoginButton.FileNamePattern);
+        Assert.DoesNotContain("\\", LoginButton.FileNamePattern);
+    }
+
+    [Fact]
     public void Inject_adds_the_script_before_the_body_end()
     {
         var result = LoginButton.Inject(Page, true);
