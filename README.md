@@ -218,10 +218,12 @@ browsers, this still works:
 ### Linking from an app
 
 `/sso/link?code=NNNNNN` pre-fills the code only while the Quick Connect request is under three minutes old and
-still waiting. If the browser is not signed in yet, the code is carried through the provider sign-in and
-re-checked when you come back. The confirmation shows the device, the app and how long ago the request was
-created; a code that came from a link also carries a warning that the link may have been sent by someone else.
-An older, unknown or already-approved code is not pre-filled: type the code shown on the device.
+still waiting. The page itself is always rendered empty; its script checks the code through the same rate-limited
+lookup as a typed code, so a URL cannot be used to probe which codes are live. If the browser is not signed in
+yet, the code is carried through the provider sign-in and re-checked when you come back. The confirmation shows
+the device, the app and how long ago the request was created; a code that came from a link also carries a warning
+that the link may have been sent by someone else. An older, unknown or already-approved code is not pre-filled:
+type the code shown on the device.
 
 ## Linking a TV
 

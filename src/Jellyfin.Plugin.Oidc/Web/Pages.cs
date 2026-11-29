@@ -17,6 +17,7 @@ public static class Pages
     private const string SharedStyle = """
         :root { color-scheme: dark; }
         * { box-sizing: border-box; }
+        [hidden] { display: none !important; }
         body {
             margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
             background: #0f1014; color: #e6e6e6;
@@ -584,6 +585,7 @@ public static class Pages
 
         var safeCode = QuickConnectCode.Normalize(code) ?? string.Empty;
         var fromUrl = codeFromUrl && safeCode.Length > 0;
+        var submitHidden = fromUrl ? " hidden" : string.Empty;
         var signInLabel = string.IsNullOrWhiteSpace(buttonText)
             ? "Sign in with single sign-on"
             : buttonText.Trim();
@@ -603,7 +605,7 @@ public static class Pages
             <form id="link-form" method="post" action="/sso/link" autocomplete="off">
             <input type="hidden" name="csrf" value="%%CSRF%%">
             <input id="code" class="code-input" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
-                   placeholder="000000" autocomplete="one-time-code" aria-label="6-digit code" autofocus required value="%%CODE%%">
+                   placeholder="000000" autocomplete="one-time-code" aria-label="6-digit code" autofocus required value="">
             <div id="lookup" class="notice info" hidden></div>
             <div id="lookup-error" class="notice bad" hidden></div>
             <div id="confirm" hidden>
@@ -615,10 +617,10 @@ public static class Pages
                 <p id="request-age" class="muted"></p>
                 <div class="row">
                     <button type="button" id="cancel" class="button secondary">Cancel</button>
-                    <button type="submit" id="approve" class="button">Yes, sign in</button>
+                    <button type="button" id="approve" class="button">Yes, sign in</button>
                 </div>
             </div>
-            <div id="submit-row" class="row">
+            <div id="submit-row" class="row"%%SUBMITHIDDEN%%>
                 <button type="submit" class="button block">Continue</button>
             </div>
             </form>
@@ -637,6 +639,7 @@ public static class Pages
             const urlWarning = document.getElementById('url-warning');
             const initialCode = %%INITIAL%%;
             let codeFromUrl = %%FROMURL%%;
+            let confirmClicked = false;
             let lastLookedUp = null;
             let timer = null;
 
@@ -646,11 +649,23 @@ public static class Pages
                 lookup.hidden = true;
                 lookupError.hidden = true;
                 urlWarning.hidden = true;
+                confirmClicked = false;
                 lastLookedUp = null;
             }
 
-            async function doLookup() {
-                const code = input.value.trim();
+            function showLookupError(message, fromUrl) {
+                lookup.hidden = true;
+                lookupError.hidden = false;
+                lookupError.textContent = message;
+                confirm.hidden = true;
+                urlWarning.hidden = true;
+                codeFromUrl = false;
+                if (fromUrl) input.value = '';
+                submitRow.hidden = false;
+                lastLookedUp = null;
+            }
+
+            async function doLookup(code, fromUrl) {
                 if (!/^[0-9]{6}$/.test(code) || code === lastLookedUp) return;
                 lastLookedUp = code;
                 lookupError.hidden = true;
@@ -665,14 +680,18 @@ public static class Pages
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok || !data.found) {
-                        lookup.hidden = true;
-                        lookupError.hidden = false;
-                        lookupError.textContent = data.message || 'That code was not found or has expired. Check the TV and try again.';
-                        confirm.hidden = true;
-                        submitRow.hidden = false;
+                        showLookupError(
+                            data.message || 'That code was not found or has expired. Check the TV and try again.',
+                            fromUrl);
+                        return;
+                    }
+                    if (fromUrl && data.fresh !== true) {
+                        showLookupError('That link is out of date. Type the code shown on the device.', true);
                         return;
                     }
                     lookup.hidden = true;
+                    if (fromUrl) input.value = code;
+                    codeFromUrl = fromUrl;
                     deviceEl.textContent = data.device || 'this device';
                     deviceDetailEl.textContent =
                         'Device: ' + (data.deviceName || 'unknown device') +
@@ -682,9 +701,7 @@ public static class Pages
                     submitRow.hidden = true;
                     confirm.hidden = false;
                 } catch (e) {
-                    lookup.hidden = true;
-                    lookupError.hidden = false;
-                    lookupError.textContent = 'Could not check the code. Please try again.';
+                    showLookupError('Could not check the code. Please try again.', fromUrl);
                 }
             }
 
@@ -695,7 +712,9 @@ public static class Pages
                 codeFromUrl = false;
                 resetConfirm();
                 clearTimeout(timer);
-                if (input.value.length === 6) timer = setTimeout(doLookup, 150);
+                if (input.value.length === 6) {
+                    timer = setTimeout(() => doLookup(input.value.trim(), false), 150);
+                }
             });
 
             document.getElementById('cancel').addEventListener('click', () => {
@@ -705,7 +724,28 @@ public static class Pages
                 input.focus();
             });
 
+            document.getElementById('approve').addEventListener('click', () => {
+                // The Yes button is deliberately not a submit button: it sets
+                // the confirmation flag and asks the form to submit, so an
+                // implicit Enter press cannot use it for a URL code.
+                confirmClicked = true;
+                if (typeof form.requestSubmit === 'function') {
+                    form.requestSubmit();
+                } else {
+                    form.submit();
+                }
+            });
+
             form.addEventListener('submit', (event) => {
+                // A URL-supplied code may only be submitted with the "Yes,
+                // sign in" button, after the warning and the request details
+                // have been shown. Continue is hidden until then, and Enter is
+                // refused here as well.
+                if (codeFromUrl && !confirmClicked) {
+                    event.preventDefault();
+                    return;
+                }
+
                 if (input.value.length !== 6) {
                     event.preventDefault();
                     lookupError.hidden = false;
@@ -713,12 +753,11 @@ public static class Pages
                 }
             });
 
-            // A code from /sso/link?code=… only pre-fills the field. It is
-            // looked up (read-only) and still needs the confirmation click;
-            // urlWarning marks it as lower-trust than a typed code.
+            // The URL code is not put into the input server-side. This
+            // rate-limited lookup decides whether it is fresh enough to show,
+            // and only then is it filled in.
             if (initialCode) {
-                input.value = initialCode;
-                doLookup();
+                doLookup(initialCode, true);
             }
             </script></body></html>
             """;
@@ -727,9 +766,9 @@ public static class Pages
             .Replace("%%STYLE%%", SharedStyle, StringComparison.Ordinal)
             .Replace("%%USERNAME%%", Encode(session.Username), StringComparison.Ordinal)
             .Replace("%%CSRF%%", Encode(csrfToken), StringComparison.Ordinal)
-            .Replace("%%CODE%%", Encode(safeCode), StringComparison.Ordinal)
             .Replace("%%INITIAL%%", ScriptString(safeCode), StringComparison.Ordinal)
             .Replace("%%FROMURL%%", fromUrl ? "true" : "false", StringComparison.Ordinal)
+            .Replace("%%SUBMITHIDDEN%%", submitHidden, StringComparison.Ordinal)
             .Replace("%%LINKWARNING%%", Encode(linkWarning), StringComparison.Ordinal);
     }
 

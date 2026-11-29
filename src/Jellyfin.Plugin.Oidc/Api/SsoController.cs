@@ -408,7 +408,7 @@ public class SsoController : ControllerBase
     /// <summary>
     /// The TV-link page.
     /// </summary>
-    /// <param name="code">Optional six-digit code to pre-fill.</param>
+    /// <param name="code">Optional six-digit code to hand to the page script.</param>
     /// <returns>HTML.</returns>
     [HttpGet("link")]
     public IActionResult Link([FromQuery] string? code)
@@ -418,46 +418,20 @@ public class SsoController : ControllerBase
         var buttonText = string.IsNullOrWhiteSpace(configuration.ButtonText) ? "Sign in" : configuration.ButtonText;
         var safeCode = QuickConnectCode.Normalize(code);
 
-        // The freshness check runs only when the signed-in form is rendered,
-        // i.e. when a code could actually be shown. The unsigned sign-in page
-        // carries any syntactically valid code through the provider but never
-        // displays it, so an anonymous request cannot use this page to learn
-        // whether a code exists: that would be an enumeration oracle for the
-        // same one-click phishing vector this gate defends against.
+        // The form is always rendered with an empty code field, and this
+        // endpoint never looks the code up: a different page for a hit and a
+        // miss would be an un-rate-limited enumeration oracle for live Quick
+        // Connect codes. A syntactically valid ?code= value is handed to the
+        // page script, which checks freshness through the same rate-limited
+        // /sso/link/lookup as a typed code.
         if (!TryGetSession(out var session))
         {
             return Html(StatusCodes.Status200OK, Pages.LinkSignIn(buttonText, safeCode));
         }
 
-        // A code from ?code= is convenient for the app hand-off, but a link is
-        // also what a phisher sends. Only pre-fill while the Quick Connect
-        // request is young and still waiting; an old, unknown or already
-        // approved code is dropped and the user has to type the code from the
-        // device's screen. The age is checked again here, after a possible
-        // OIDC round trip, so a slow sign-in also fails closed.
-        var codeFromUrl = false;
-        if (safeCode is not null)
-        {
-            var fresh = QuickConnectInspector.TryGetPendingRequest(_quickConnect, safeCode, out var pending)
-                && pending is not null
-                && !pending.Authenticated
-                && QuickConnectInspector.IsFresh(
-                    pending.DateAdded,
-                    DateTime.UtcNow,
-                    QuickConnectInspector.UrlCodeMaxAge);
-            if (fresh)
-            {
-                codeFromUrl = true;
-            }
-            else
-            {
-                safeCode = null;
-            }
-        }
-
         return Html(
             StatusCodes.Status200OK,
-            Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session), safeCode, codeFromUrl, buttonText));
+            Pages.LinkForm(session, _sessionTokens.CreateCsrfToken(session), safeCode, safeCode is not null, buttonText));
     }
 
     /// <summary>
@@ -502,10 +476,18 @@ public class SsoController : ControllerBase
             return new JsonResult(new { found = false, message = "That code was not found or has expired. Check the TV and try again." });
         }
 
-        var (ageSeconds, ageText) = QuickConnectInspector.DescribeAge(pending.DateAdded, DateTime.UtcNow);
+        var now = DateTime.UtcNow;
+        var (ageSeconds, ageText) = QuickConnectInspector.DescribeAge(pending.DateAdded, now);
+        var fresh = !pending.Authenticated
+            && QuickConnectInspector.IsFresh(
+                pending.DateAdded,
+                now,
+                QuickConnectInspector.UrlCodeMaxAge);
+
         return new JsonResult(new
         {
             found = true,
+            fresh,
             device = QuickConnectInspector.DescribeDevice(pending),
             deviceName = QuickConnectInspector.DescribeDeviceName(pending),
             appName = QuickConnectInspector.DescribeAppName(pending),

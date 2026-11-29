@@ -845,6 +845,13 @@ expect_contains "link lookup formats the request age" \
   "$(printf '%s' "$LOOKUP" | jq -r '.ageText')" "Requested"
 expect_eq "link lookup returns the device name and app" "true" \
   "$(printf '%s' "$LOOKUP" | jq -r '.deviceName == "Living Room TV" and .appName == "E2E TV"')"
+expect_eq "a fresh request is marked fresh by the lookup" "true" \
+  "$(printf '%s' "$LOOKUP" | jq -r '.fresh')"
+
+expect_contains "a typed link page renders an empty input" "$LINK_PAGE" "value=\"\""
+expect_contains "a typed link page has no URL code" "$LINK_PAGE" "const initialCode = \"\";"
+expect_not_contains "a typed link page shows Continue" \
+  "$LINK_PAGE" "id=\"submit-row\" class=\"row\" hidden"
 
 BAD_CSRF=$(curl -s -b "$LINK_JAR" -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" \
   --data-urlencode "code=$QC_CODE" --data-urlencode "csrf=wrong")
@@ -882,19 +889,42 @@ expect_eq "opening the link URL approves nothing" "false" \
   "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
 
 PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=$QC2_CODE")
-expect_contains "signed-in link page pre-fills the code" "$PREFILL" "value=\"$QC2_CODE\""
-expect_contains "the pre-filled code is looked up on load" "$PREFILL" "if (initialCode) {"
+expect_contains "signed-in link page renders an empty input" "$PREFILL" "value=\"\""
+expect_not_contains "the URL code is not server-rendered into the input" "$PREFILL" "value=\"$QC2_CODE\""
+expect_contains "the URL code is handed to the script" "$PREFILL" "const initialCode = \"$QC2_CODE\";"
 expect_contains "a URL-supplied code is marked as from a link" "$PREFILL" "let codeFromUrl = true;"
+expect_contains "a URL-supplied code hides Continue" "$PREFILL" "id=\"submit-row\" class=\"row\" hidden"
+expect_contains "the URL code is checked on load" "$PREFILL" "doLookup(initialCode, true);"
 expect_contains "a URL-supplied code shows the link warning" \
   "$PREFILL" "If someone sent you this link, stop."
 expect_contains "the link warning names the sign-in action" \
   "$PREFILL" "Only continue if you just tapped"
+PREFILL_LOOKUP=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link/lookup" \
+  -H 'Content-Type: application/json' -d "{\"code\":\"$QC2_CODE\"}")
+expect_eq "a fresh URL code is fresh in the lookup" "true" \
+  "$(printf '%s' "$PREFILL_LOOKUP" | jq -r '.fresh')"
+
 BAD_CODE_PAGE=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
 expect_not_contains "an invalid code is not echoed" "$BAD_CODE_PAGE" "alert(1)"
-expect_contains "an invalid code leaves the field empty" "$BAD_CODE_PAGE" "const initialCode = \"\";"
+expect_contains "an invalid code leaves the field empty" "$BAD_CODE_PAGE" "value=\"\""
+expect_contains "an invalid code is not marked from a link" "$BAD_CODE_PAGE" "let codeFromUrl = false;"
+expect_not_contains "an invalid code does not hide Continue" \
+  "$BAD_CODE_PAGE" "id=\"submit-row\" class=\"row\" hidden"
+
 UNKNOWN_PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=000001")
-expect_contains "an unknown URL code is not pre-filled" "$UNKNOWN_PREFILL" "const initialCode = \"\";"
-expect_contains "an unknown URL code is not marked from a link" "$UNKNOWN_PREFILL" "let codeFromUrl = false;"
+expect_contains "an unknown URL code is not rendered in the input" "$UNKNOWN_PREFILL" "value=\"\""
+expect_not_contains "an unknown URL code is not in the input value" "$UNKNOWN_PREFILL" "value=\"000001\""
+expect_contains "an unknown URL code is handed to the script" \
+  "$UNKNOWN_PREFILL" "const initialCode = \"000001\";"
+expect_contains "the signed-in page does not reveal whether the code exists" \
+  "$UNKNOWN_PREFILL" "let codeFromUrl = true;"
+expect_contains "an unknown URL code hides Continue until the lookup" \
+  "$UNKNOWN_PREFILL" "id=\"submit-row\" class=\"row\" hidden"
+UNKNOWN_LOOKUP=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link/lookup" \
+  -H 'Content-Type: application/json' -d '{"code":"000001"}')
+expect_eq "an unknown code is not found" "false" "$(printf '%s' "$UNKNOWN_LOOKUP" | jq -r '.found')"
+expect_eq "an unknown code is not fresh" "false" "$(printf '%s' "$UNKNOWN_LOOKUP" | jq -r '.fresh // false')"
+
 PREFILL_CSRF=$(printf '%s' "$PREFILL" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -1)
 PREFILL_RESULT=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link" \
   --data-urlencode "code=$QC2_CODE" --data-urlencode "csrf=$PREFILL_CSRF")
@@ -902,10 +932,19 @@ expect_contains "a pre-filled code is approved only after the confirmation submi
   "$PREFILL_RESULT" "now signed in as alice"
 expect_eq "the pre-filled code is authenticated after the submit" "true" \
   "$(curl -s "$JF/QuickConnect/Connect?secret=$QC2_SECRET" | jq -r '.Authenticated')"
+
 USED_PREFILL=$(curl -s -b "$LINK_JAR" "$JF/sso/link?code=$QC2_CODE")
-expect_contains "an already-approved URL code is not pre-filled" "$USED_PREFILL" "const initialCode = \"\";"
-expect_contains "an already-approved URL code is not marked from a link" \
-  "$USED_PREFILL" "let codeFromUrl = false;"
+expect_contains "an already-approved URL code is not rendered in the input" "$USED_PREFILL" "value=\"\""
+expect_contains "the used URL code is still handed to the script" \
+  "$USED_PREFILL" "const initialCode = \"$QC2_CODE\";"
+expect_contains "the signed-in page does not reveal that the code is used" \
+  "$USED_PREFILL" "let codeFromUrl = true;"
+USED_LOOKUP=$(curl -s -b "$LINK_JAR" -X POST "$JF/sso/link/lookup" \
+  -H 'Content-Type: application/json' -d "{\"code\":\"$QC2_CODE\"}")
+expect_eq "an approved code is found" "true" "$(printf '%s' "$USED_LOOKUP" | jq -r '.found')"
+expect_eq "an approved code is not fresh" "false" "$(printf '%s' "$USED_LOOKUP" | jq -r '.fresh')"
+expect_eq "an approved code is marked authenticated" "true" \
+  "$(printf '%s' "$USED_LOOKUP" | jq -r '.alreadyAuthorized')"
 
 # Link page without a session.
 NO_SESSION=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$JF/sso/link" --data-urlencode "code=123456" --data-urlencode "csrf=x")

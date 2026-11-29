@@ -11,21 +11,37 @@ public class LinkPageCodeTests
         new(Guid.NewGuid(), "alice", "session-id", DateTimeOffset.UtcNow.AddMinutes(15));
 
     [Fact]
-    public void Link_form_pre_fills_a_six_digit_code()
+    public void Link_form_with_a_url_code_renders_an_empty_input()
     {
-        var html = Pages.LinkForm(Session(), "csrf-token", "123456");
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
 
-        Assert.Contains("value=\"123456\"", html);
+        Assert.DoesNotContain("value=\"123456\"", html);
+        Assert.Contains("value=\"\"", html);
         Assert.Contains("const initialCode = \"123456\";", html);
+        Assert.Contains("let codeFromUrl = true;", html);
+        Assert.Contains("id=\"submit-row\" class=\"row\" hidden", html);
+    }
+
+    [Fact]
+    public void Link_form_without_a_code_shows_the_typed_form()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token");
+
+        Assert.Contains("value=\"\"", html);
+        Assert.Contains("const initialCode = \"\";", html);
+        Assert.Contains("let codeFromUrl = false;", html);
+        Assert.DoesNotContain("id=\"submit-row\" class=\"row\" hidden", html);
     }
 
     [Fact]
     public void Link_form_ignores_an_invalid_code()
     {
-        var html = Pages.LinkForm(Session(), "csrf-token", "12345");
+        var html = Pages.LinkForm(Session(), "csrf-token", "12345", codeFromUrl: true);
 
         Assert.Contains("value=\"\"", html);
         Assert.Contains("const initialCode = \"\";", html);
+        Assert.Contains("let codeFromUrl = false;", html);
+        Assert.DoesNotContain("id=\"submit-row\" class=\"row\" hidden", html);
     }
 
     [Fact]
@@ -33,7 +49,7 @@ public class LinkPageCodeTests
     {
         const string hostile = "\"></script><script>alert(1)</script>";
 
-        var html = Pages.LinkForm(Session(), "csrf-token", hostile);
+        var html = Pages.LinkForm(Session(), "csrf-token", hostile, codeFromUrl: true);
 
         Assert.DoesNotContain("<script>alert(1)</script>", html);
         Assert.DoesNotContain("alert(1)", html);
@@ -71,11 +87,43 @@ public class LinkPageCodeTests
     [Fact]
     public void Link_form_still_requires_the_confirmation()
     {
-        var html = Pages.LinkForm(Session(), "csrf-token", "123456");
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
 
         Assert.Contains("id=\"confirm\" hidden", html);
         Assert.Contains("Yes, sign in", html);
         Assert.Contains("/sso/link/lookup", html);
+        Assert.Contains("doLookup(initialCode, true);", html);
+        Assert.DoesNotContain("input.value = initialCode", html);
+    }
+
+    [Fact]
+    public void Link_form_only_lets_the_confirm_button_submit_a_url_code()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
+
+        Assert.Contains("if (codeFromUrl && !confirmClicked)", html);
+        Assert.Contains("type=\"button\" id=\"approve\"", html);
+        Assert.Contains("form.requestSubmit()", html);
+        Assert.Contains("event.preventDefault();", html);
+    }
+
+    [Fact]
+    public void Link_form_hidden_rows_stay_hidden_despite_the_row_display_rule()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
+
+        Assert.Contains("[hidden] { display: none !important; }", html);
+        Assert.Contains("id=\"submit-row\" class=\"row\" hidden", html);
+    }
+
+    [Fact]
+    public void Link_form_url_lookup_uses_the_fresh_flag_and_clears_on_failure()
+    {
+        var html = Pages.LinkForm(Session(), "csrf-token", "123456", codeFromUrl: true);
+
+        Assert.Contains("if (fromUrl && data.fresh !== true)", html);
+        Assert.Contains("if (fromUrl) input.value = '';", html);
+        Assert.Contains("submitRow.hidden = false;", html);
     }
 
     [Fact]
@@ -89,6 +137,8 @@ public class LinkPageCodeTests
             buttonText: "Sign in with Pocket ID");
 
         Assert.Contains("let codeFromUrl = true;", html);
+        Assert.Contains("value=\"\"", html);
+        Assert.DoesNotContain("value=\"123456\"", html);
         Assert.Contains("id=\"url-warning\"", html);
         Assert.Contains(
             "Only continue if you just tapped Sign in with Pocket ID in your own Jellyfin app. "

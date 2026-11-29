@@ -200,6 +200,19 @@ async function appShellTest(browser, problems) {
   const browserContext = await browser.newContext();
   const linkPage = await browserContext.newPage();
   linkPage.on('pageerror', (error) => problems.push('browser pageerror: ' + error.message));
+
+  // Delay the first lookup so the in-flight state is observable: the server
+  // must not have put the URL code into the input, and Continue must stay
+  // hidden until the rate-limited lookup has answered.
+  let firstLookup = true;
+  await linkPage.route('**/sso/link/lookup', async (route) => {
+    if (firstLookup) {
+      firstLookup = false;
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    await route.continue();
+  });
+
   await linkPage.goto(opened, { waitUntil: 'domcontentloaded' });
 
   const signIn = linkPage.locator('a.button.block').first();
@@ -209,11 +222,36 @@ async function appShellTest(browser, problems) {
   }
 
   await linkPage.waitForSelector('#code', { timeout: 20000 });
-  const filled = await linkPage.inputValue('#code');
-  console.log('pre-filled code matches:', filled === code);
-  if (filled !== code) problems.push('the code was not carried through sign-in');
+  const beforeLookupValue = await linkPage.inputValue('#code');
+  const beforeLookupDefault = await linkPage.evaluate(() => document.getElementById('code').defaultValue);
+  const beforeLookupContinue = await linkPage.locator('#submit-row').isVisible();
+  console.log('URL page before the lookup: input=', JSON.stringify(beforeLookupValue),
+    'html value=', JSON.stringify(beforeLookupDefault), 'Continue visible=', beforeLookupContinue);
+  if (beforeLookupValue !== '') problems.push('the URL code was in the input before the lookup');
+  if (beforeLookupDefault !== '') problems.push('the server rendered the URL code into the input');
+  if (beforeLookupContinue) problems.push('Continue was visible before the URL lookup');
 
   await linkPage.waitForSelector('#confirm:not([hidden])', { timeout: 20000 });
+  await linkPage.unroute('**/sso/link/lookup');
+
+  const filled = await linkPage.inputValue('#code');
+  console.log('pre-filled code matches:', filled === code);
+  if (filled !== code) problems.push('the code was not filled in after the lookup');
+
+  // The confirmation is visible, but Enter must not submit a URL code: only
+  // the Yes button may.
+  const beforeEnterUrl = linkPage.url();
+  await linkPage.press('#code', 'Enter');
+  await linkPage.waitForTimeout(300);
+  if (linkPage.url() !== beforeEnterUrl) {
+    problems.push('Enter submitted a URL code without the Yes button');
+  } else {
+    console.log('Enter did not submit the URL code');
+  }
+  if (await linkPage.locator('#submit-row').isVisible()) {
+    problems.push('Continue was visible after the URL confirmation');
+  }
+
   const confirmText = (await linkPage.locator('#confirm p').first().innerText()).replace(/\n/g, ' ').trim();
   console.log('app link confirm:', confirmText);
 
@@ -266,24 +304,36 @@ async function appShellTest(browser, problems) {
   if (!/is now signed in as alice/.test(resultText)) problems.push('the browser did not approve the app code');
 
   // A URL code whose request is unknown is not pre-filled and does not reach
-  // the confirmation block. The user has to type the code from the device.
+  // the confirmation block. The failed lookup leaves the empty type-the-code
+  // form usable.
   await linkPage.goto(BASE + '/sso/link?code=000001', { waitUntil: 'domcontentloaded' });
   await linkPage.waitForSelector('#code', { timeout: 20000 });
+  await linkPage.waitForSelector('#lookup-error:not([hidden])', { timeout: 20000 });
   const unknownFilled = await linkPage.inputValue('#code');
-  const unknownWarning = await linkPage.locator('#url-warning').isVisible();
   const unknownConfirm = await linkPage.locator('#confirm').isVisible();
-  console.log('unknown URL code pre-filled:', JSON.stringify(unknownFilled));
+  const unknownSubmit = await linkPage.locator('#submit-row').isVisible();
+  const unknownError = (await linkPage.locator('#lookup-error').innerText()).trim();
+  console.log('unknown URL code:', JSON.stringify(unknownFilled), '| error:', unknownError.replace(/\n/g, ' '));
   if (unknownFilled !== '') problems.push('an unknown URL code was pre-filled');
-  if (unknownWarning) problems.push('an unknown URL code showed the link warning');
   if (unknownConfirm) problems.push('an unknown URL code reached the confirmation');
+  if (!unknownSubmit) problems.push('the unknown-code error did not leave the empty form usable');
+  if (!/not found|expired/i.test(unknownError)) problems.push('the unknown-code error was not shown');
 
-  // The code that was just approved is no longer a fresh request, so it is not
-  // pre-filled either (the same rule as a code older than three minutes).
+  // The code that was just approved is no longer a fresh request either: the
+  // lookup returns found=true with fresh=false, and the page falls back to the
+  // empty form instead of the confirmation.
   await linkPage.goto(BASE + '/sso/link?code=' + encodeURIComponent(code), { waitUntil: 'domcontentloaded' });
   await linkPage.waitForSelector('#code', { timeout: 20000 });
+  await linkPage.waitForSelector('#lookup-error:not([hidden])', { timeout: 20000 });
   const usedFilled = await linkPage.inputValue('#code');
-  console.log('approved URL code pre-filled:', JSON.stringify(usedFilled));
+  const usedSubmit = await linkPage.locator('#submit-row').isVisible();
+  const usedConfirm = await linkPage.locator('#confirm').isVisible();
+  const usedError = (await linkPage.locator('#lookup-error').innerText()).trim();
+  console.log('approved URL code:', JSON.stringify(usedFilled), '| error:', usedError.replace(/\n/g, ' '));
   if (usedFilled !== '') problems.push('an already-approved URL code was pre-filled');
+  if (usedConfirm) problems.push('an already-approved URL code reached the confirmation');
+  if (!usedSubmit) problems.push('the already-approved error did not leave the empty form usable');
+  if (!/out of date/i.test(usedError)) problems.push('the already-approved code did not report an out-of-date link');
 
   // A URL code older than three minutes must not be pre-filled either. Create
   // a real request and let it cross the limit; Quick Connect keeps it for ten
@@ -303,9 +353,14 @@ async function appShellTest(browser, problems) {
       waitUntil: 'domcontentloaded',
     });
     await linkPage.waitForSelector('#code', { timeout: 20000 });
+    await linkPage.waitForSelector('#lookup-error:not([hidden])', { timeout: 20000 });
     const oldFilled = await linkPage.inputValue('#code');
-    console.log('old URL code pre-filled:', JSON.stringify(oldFilled));
+    const oldSubmit = await linkPage.locator('#submit-row').isVisible();
+    const oldError = (await linkPage.locator('#lookup-error').innerText()).trim();
+    console.log('old URL code:', JSON.stringify(oldFilled), '| error:', oldError.replace(/\n/g, ' '));
     if (oldFilled !== '') problems.push('a URL code older than three minutes was pre-filled');
+    if (!oldSubmit) problems.push('the old-code error did not leave the empty form usable');
+    if (!/out of date/i.test(oldError)) problems.push('the old code did not report an out-of-date link');
   }
 
   // The app page polls /QuickConnect/Connect, calls
