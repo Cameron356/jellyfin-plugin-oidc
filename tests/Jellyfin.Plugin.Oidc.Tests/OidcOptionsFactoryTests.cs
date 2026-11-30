@@ -51,7 +51,7 @@ public class OidcOptionsFactoryTests
     {
         Assert.NotNull(OidcOptionsFactory.Create(Config("http://127.0.0.1:8080/default"), "http://127.0.0.1:8096/sso/callback"));
         Assert.NotNull(OidcOptionsFactory.Create(Config("http://localhost:8080"), "http://127.0.0.1:8096/sso/callback"));
-        Assert.NotNull(OidcOptionsFactory.Create(Config("http://172.28.0.10:8080/default"), "http://127.0.0.1:8096/sso/callback"));
+        Assert.NotNull(OidcOptionsFactory.Create(Config("http://10.243.0.10:8080/default"), "http://127.0.0.1:8096/sso/callback"));
     }
 
     [Fact]
@@ -67,10 +67,10 @@ public class OidcOptionsFactoryTests
         Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("127.0.0.1"));
         Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("::1"));
         Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("10.1.2.3"));
-        Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("192.168.1.10"));
+        Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("10.2.3.4"));
         Assert.True(OidcOptionsFactory.IsLoopbackOrPrivate("172.20.0.1"));
         Assert.False(OidcOptionsFactory.IsLoopbackOrPrivate("172.32.0.1"));
-        Assert.False(OidcOptionsFactory.IsLoopbackOrPrivate("8.8.8.8"));
+        Assert.False(OidcOptionsFactory.IsLoopbackOrPrivate("203.0.113.10"));
         Assert.False(OidcOptionsFactory.IsLoopbackOrPrivate("auth.example.com"));
     }
 }
